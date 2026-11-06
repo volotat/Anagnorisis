@@ -280,6 +280,11 @@ import StarRatingComponent from '/modules/StarRating.js';
         // Emit event to update last_played timestamp for the video
         socket.emit('emit_videos_page_video_start_playing', fileData.file_path);
 
+        // Let the browser start the video by itself once it has data, on top of
+        // the play() below: a play() that lands before an internal reload of
+        // the element (hls.js recovering from an error) is cancelled by it.
+        video.autoplay = true;
+
         // Use an HLS.js player
         if (Hls.isSupported()) {
           const hls = new Hls({
@@ -321,13 +326,6 @@ import StarRatingComponent from '/modules/StarRating.js';
               video.currentTime = 0; // Reset again just to be sure
               video.play().catch(err => console.log('Auto-play prevented:', err));
             }, 100);
-          });
-          hls.on(Hls.Events.LEVEL_LOADED, function(event, data) {
-            console.log('HLS level loaded:', data);
-            // Set correct duration from the level details if available
-            if (data.details && data.details.totalduration) {
-              video.duration = data.details.totalduration;
-            }
           });
           hls.on(Hls.Events.FRAG_LOADING, function() { /* document.getElementById('loading-indicator').style.display = 'block'; */ });
           hls.on(Hls.Events.FRAG_LOADED, function() { /* document.getElementById('loading-indicator').style.display = 'none'; */ });
@@ -423,7 +421,8 @@ import StarRatingComponent from '/modules/StarRating.js';
 
           // 1. Stop video playback
           video.pause();
-          
+          video.autoplay = false;
+
           // 2. Destroy HLS player if it exists
           if (window.currentHls) {
             window.currentHls.destroy();
