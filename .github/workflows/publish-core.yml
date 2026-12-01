@@ -1,0 +1,47 @@
+name: Publish anagnorisis-core
+on:
+  push:
+    branches: [main]
+    paths: ['anagnorisis_core/pyproject.toml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - id: v
+        run: |
+          V=$(python -c "import tomllib;print(tomllib.load(open('anagnorisis_core/pyproject.toml','rb'))['project']['version'])")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if curl -sf "https://pypi.org/pypi/anagnorisis-core/$V/json" >/dev/null
+          then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.v.outputs.new == 'true'
+        run: |
+          pipx run build anagnorisis_core --outdir dist
+          pipx run twine check dist/*
+      - if: steps.v.outputs.new == 'true'
+        uses: actions/upload-artifact@v4
+        with: { name: dist, path: dist/ }
+
+  publish:
+    needs: build
+    if: needs.build.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write    # Trusted Publishing
+      contents: write    # push the core-v* tag
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist/ }
+      - uses: pypa/gh-action-pypi-publish@release/v1
+      - run: |
+          git tag "core-v${{ needs.build.outputs.version }}"
+          git push origin "core-v${{ needs.build.outputs.version }}"

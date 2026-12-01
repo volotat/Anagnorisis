@@ -1,5 +1,19 @@
 # Change History
 
+### Version 0.4.13 (01.12.2026)
+
+*  **Core Describing:**
+    *   Whether the describing model runs in 4-bit or full precision, and how much free video memory it waits for, are now decided automatically from the GPU instead of being fixed in the config. Both settings default to `auto`, and a number still overrides them.
+    *   Cards where 4-bit loading does not work, such as AMD cards under ROCm, now fall back to full precision when they have enough memory, instead of failing to describe anything.
+*  **Core Packaging:**
+    *   `anagnorisis-core` is published on PyPI and can be installed with `pip install anagnorisis-core`. A new version is released automatically whenever the package's version number changes.
+*  **Videos:**
+    *   When a video ended, the player sometimes jumped to one that had already been played instead of the next in the queue. It now always moves to the next one, and the previous video's stream is stopped when a new one starts.
+    *   The next video now starts playing on its own, without having to press play.
+    *   Previous and next buttons appear at the sides of the player when the mouse moves there. The media keys on the keyboard work as well, as they already did in the Music module.
+    *   The playing video can be rated with stars shown at the bottom of the screen.
+
+
 ### Version 0.4.12 (31.08.2026)
 
 Another speed release, this time entirely in the search path. Nothing here changes a description or an embedding, so results are identical to 0.4.11: only the time taken to find them changed. The gains grow with the size of the library, so the demo set understates them.
