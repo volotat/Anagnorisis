@@ -59,7 +59,10 @@ function renderCustomData(fileData) { // Function for custom data rendering
     // File Path
     const filePathElement = document.createElement('p');
     filePathElement.className = 'file-info file-path';
-    filePathElement.innerHTML = `<b>Path:</b>&nbsp;${fileData.file_path}`;
+    const pathLabel = document.createElement('b');
+    pathLabel.textContent = 'Path:';
+    filePathElement.appendChild(pathLabel);
+    filePathElement.appendChild(document.createTextNode('\u00A0' + (fileData.file_path || '')));
     dataContainer.appendChild(filePathElement);
 
     // File Size
@@ -340,7 +343,7 @@ function renderCustomData(fileData) { // Function for custom data rendering
 
     // Display current search status
     socket.on('emit_show_search_status', (status) => {
-      $('.music-search-status').html(status);
+      $('.music-search-status').text(status);
     });
 
     // Show current media folder path

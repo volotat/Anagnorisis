@@ -567,7 +567,7 @@ import createModuleMetaEditors from '/modules/ModuleMetaEditors.js';
 
     // Display current search status
     socket.on('emit_show_search_status', (status) => {
-      $('.image-search-status').html(status);
+      $('.image-search-status').text(status);
     });
 
     // Show current media folder path

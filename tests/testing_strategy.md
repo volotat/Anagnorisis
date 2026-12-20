@@ -1,11 +1,14 @@
 ## Automated Tests
 
-Automated tests live in `tests/` and are split into tiers based on their hardware requirements. See `tests/commands.sh` for exact Docker run commands.
+Automated tests live in `tests/` and `anagnorisis_core/tests/`, split into tiers based on their hardware requirements.
+
+The test container (`tests/Dockerfile.test`) is a thin layer on top of the production `anagnorisis:cuda` image (adding only `pytest` and `colorama`). Build the app image once (`docker compose build`) and the test image builds in ~2 seconds against the exact environment that ships—no duplicate CUDA/PyTorch download.
+
+For everyday manual use, `./tests/run_tests.sh` wraps all test tiers into one-word commands (`fast`, `smoke`, `gpu`, `clean`, `all`). See `tests/commands.sh` for both the wrapper shortcuts and the raw Docker Compose commands.
 
 ### Two suites, split along the engine boundary
 
-`pytest.ini` points at both, so a bare `pytest` runs everything. Running one at a
-time tells you which side of the boundary a failure is on.
+`pytest.ini` points at both suites and skips `@pytest.mark.gpu` by default, so a bare `pytest` runs all fast CPU/engine/security tests. Running one suite at a time tells you which side of the boundary a failure is on.
 
 **`anagnorisis_core/tests/` — the engine.** These must pass with no Flask, no
 database and no browser present, because that is exactly the situation anyone
@@ -25,8 +28,9 @@ by copying only
 | `test_sinks_and_describe.py` | `.meta` is never overwritten, deletion regenerates it, no path is published, no `.partial` files remain, and a file still being copied is not described |
 | `test_training_pairs.py` | Reading memory files: the rating comes off line 1 and never reaches the embedder; the gather loop reads every usable file |
 | `test_metadata_proxy.py` | `quantize_embedding()` — zero embedding, output length, alphabet, histogram equalisation, similar/orthogonal embeddings |
-| `test_file_paths.py` | `resolve_subpath()` — `../`, multi-hop, URL-encoded and double-encoded traversal, absolute escape, symlinks; `get_folder_structure()` |
+| `test_file_paths.py` | `resolve_subpath()` — `../`, multi-hop, URL-encoded and double-encoded traversal, absolute escape, symlinks; `authorize_vfs_path()`; `get_folder_structure()` |
 | `test_common_filters.py` | `_normalize_text()` — accents, separators, case folding; `filter_by_text(mode='file-name')` |
+| `test_recommendation_engine.py` | `sort_files_by_recommendation()` and `weighted_shuffle()` — rating ordering, all-`None` ratings, single-file edge case, non-negative finite scores |
 
 **`tests/` — the application, and the seam.**
 
@@ -51,96 +55,64 @@ docker-compose -f tests/docker-compose.test.yml run --rm anagnorisis-test pytest
 - All standard traversal variants: `../`, `%2e%2e/`, `%252e%252e/`, backslash, mixed-case `/ETC/`
 - `/etc/` and `/proc/` blocked; safe paths (normal filenames, image paths) pass through
 
-### Tier 2 — ML model tests (requires GPU + model downloads)
+### Tier 2 — ML model tests (requires GPU; reuses `./models`)
 
-These run the `__main__` blocks of each subprocess worker to verify model loading and inference produce valid output.
+GPU model tests live in `tests/test_gpu_models.py`, marked with `@pytest.mark.gpu` (skipped on bare `pytest`, opt-in with `-m gpu`). They use small sample media files already checked into the repository and reuse weights already downloaded in `./models/` (and unload each worker subprocess between classes so models never fight for VRAM on 8 GB cards):
 
+```bash
+./tests/run_tests.sh gpu
+# or directly:
+docker compose -f tests/docker-compose.test.yml run --rm anagnorisis-test pytest -m gpu -v
 ```
-python3 -m anagnorisis_core.descriptor
-python3 -m src.universal_evaluator
-python3 -m src.recommendation_engine
-python3 -m src.share_api
-```
 
-The three per-modality embedders and the four per-module engines no longer exist —
-one model and one engine replaced them. They have no `__main__` self-tests yet;
-what is worth covering instead is:
-
-- `anagnorisis_core.embedder` — load the model, embed one file of each media type, check
-  the dimension and that the CPU query tower agrees with the GPU worker (they
-  must produce interchangeable vectors, or search silently stops matching).
-- `src.content_search` — embed and compare a known file; confirm the cache key
-  written matches the one the embedding proxy rebuilds.
+`tests/test_gpu_models.py` covers:
+- **`TestOmniEmbedderGPU`**: loads `OmniEmbedder`, embeds a real image, audio clip, video clip, and text file, verifies dimension, finiteness, and basic cross-modal ranking, and asserts that the CPU `QueryEmbedder` matches the GPU worker (`cosine > 0.99`, so search queries stay aligned with indexed file vectors).
+- **`TestOmniDescriptorGPU`**: loads `OmniDescriptor` (Gemma 4), describes a real image, audio clip, video clip, and text snippet, and checks each output is non-empty and not flagged by `looks_like_a_refusal()`.
+- **`TestUniversalEvaluatorGPU`**: runs `predict()`, a 3-epoch `train_full()` loop into a temporary folder, verifies progress callbacks, checkpoint writing, `.hash` mirroring, and transparent subprocess reload after `unload()`.
 
 ### TODO — Structural improvements (future work)
 
-- **Migrate `__main__` scripts to pytest** so model tests produce structured pass/fail output and can be filtered with `-k`.
 - **Shared test fixtures** — create `tests/fixtures/` with one real JPEG, WAV, and TXT file reused across all engine tests instead of generating synthetic data per test.
 - **Two-tier CI** — run Tier 1 & 3 tests in GitHub Actions on every push (no GPU needed); keep Tier 2 as manual Docker-only tests.
-- **`anagnorisis_core/models/embedder.py` self-test** — the checks listed under Tier 2 above; the CPU/GPU agreement check in particular is load-bearing and currently only verified by hand.
 - **`src/metadata/search.py` integration test** — the full `generate_full_description()` pipeline (extractor → proxy → embedder → description) on a known file, verifying caching on the second call.
 - **A GPU-isolation regression test** — assert that no search path invokes the GPU worker. This is easy to check by stubbing `OmniEmbedder._execute` to raise, and easy to break accidentally.
 - **`src/media_types` coverage** — the registry rejects duplicate extensions across types and derives each module's `media_formats`; both are startup-critical and untested.
 
 ---
 
-## Manual Clean-state Test
+## Clean-Install Test (Fresh Git Clone)
 
-* Clone the current repository state to a test folder.
-```
-mkdir -p ../Anagnorisis-test
-git ls-files -z | rsync -av --files-from=- --from0 ./ ../Anagnorisis-test
-```
+To verify that a brand-new clone of the repository builds and boots cleanly—with no untracked files, no gitignored private modules, and a completely empty `project_config`—run:
 
-* Go to the test folder.
-```
-cd ../Anagnorisis-test
+```bash
+./tests/run_tests.sh clean
 ```
 
-* Create a `docker-compose.override.yaml` in the test folder pointing to your test data:
-```
-cp docker-compose.override.example.yaml docker-compose.override.yaml
-```
-Then edit it to use a dedicated test config folder and test media folders. Use a **different port** (e.g. `5005`) and a **different container name** so it does not collide with the production instance. For example:
-```yaml
-services:
-  anagnorisis:
-    container_name: anagnorisis-app-test
-    ports:
-      - "127.0.0.1:5005:5001"
-    volumes:
-      - /path/to/your/test-config:/mnt/project_config
-      - /path/to/your/test-images:/mnt/media/images/TestImages
-      - /path/to/your/test-music:/mnt/media/music/TestMusic
-      - /path/to/your/test-text:/mnt/media/text/TestText
-      - /path/to/your/test-videos:/mnt/media/videos/TestVideos
-```
-Make sure the config folder (`/path/to/your/test-config`) exists on the host before starting — Docker may fail to create it due to permission constraints.
+What this does automatically (no permanent duplicate repo folder required):
+1. Exports a clean archive of `git HEAD` into a temporary directory (pass `--working-tree` to test uncommitted edits before committing).
+2. Builds the real production `Dockerfile` strictly from that clean export.
+3. Starts a throwaway container on `http://127.0.0.1:5099` with an empty `/mnt/project_config`, checked-in demo media mounted read-only, and host `./models` mounted read-only (pass `--fresh-models` to start with an empty `/app/models` and test HuggingFace downloads from scratch).
+4. Waits for `"All extensions initialized."`, verifies HTTP 200 on `/`, `/images`, `/music`, `/text`, `/videos`, `/train`, and `/wiki/change_history.md`, confirms `project.db` and default `config.yaml` were created cleanly, and fails if any Python traceback or module init error appears in the log.
+5. Tears down the container and removes the temporary directory automatically on exit.
 
-* Run the Docker container.
-```
-docker compose up -d --build
+### Interactive Browser Verification on a Clean Instance
+
+Pass `--keep` to leave the clean container running after the automated checks pass so you can open `http://127.0.0.1:5099` in your browser and click through searches, uploads, and training by hand:
+
+```bash
+./tests/run_tests.sh clean --keep
+# or with empty models folder to test first-run model download UI:
+./tests/run_tests.sh clean --fresh-models --keep
 ```
 
-* After the container has been build successfully, open specified `http://localhost:{EXTERNAL_PORT}` in your web browser to see that initialization process is properly displayed and all the on going initialization steps are shown.
+Press Enter in the terminal when finished to stop and remove the container and temp directory.
 
-* Wait until all the models are downloaded and the application is fully started. Watch the progress in the `logs/{CONTAINER_NAME}_log.txt` file. Or even better break the downloading process by stopping the container and make sure that all the corrupted models are correctly identified and re-downloaded upon the next start.
+### Persistent Manual Test Instance (`instances/for-test.yaml`)
 
-* Check that all the modules are opens and show their files correctly.
+If you also want a longer-lived manual test instance on port `5005` against your larger demo media dataset (so cached embeddings and descriptions persist across restarts), run it directly from this repo without copying source code to a second directory:
 
-* After opening all the modules, check the logs to make sure there were no silent errors.
-
-* Perform "file-name-based", "semantic-based" and "metadata-based" searches in all module. Make sure no errors happened in the process.
-
-* Check that all recommendation models could be trained without any errors on the `Train` page for each module.
-
-## Caution
-In case there is any changes in the codebase while testing, **do not forget** to update the code from the main project folder to the test folder again by running:
-```
-git ls-files -z | rsync -av --files-from=- --from0 ./ ../Anagnorisis-test
+```bash
+docker compose -f docker-compose.yaml -f instances/for-test.yaml up -d --build
 ```
 
-And restart the Docker:
-```
-docker compose restart
-```
+Because `Dockerfile` bakes the application code into the image, rebuilding from the main repo automatically updates the test instance without any `rsync` routine.

@@ -64,7 +64,10 @@ import StarRatingComponent from '/modules/StarRating.js';
     // File Path
     const filePathElement = document.createElement('p');
     filePathElement.className = 'file-info file-path';
-    filePathElement.innerHTML = `<b>Path:</b>&nbsp;${fileData.file_path}`;
+    const pathLabel = document.createElement('b');
+    pathLabel.textContent = 'Path:';
+    filePathElement.appendChild(pathLabel);
+    filePathElement.appendChild(document.createTextNode('\u00A0' + (fileData.file_path || '')));
     dataContainer.appendChild(filePathElement);
 
     // Hash
@@ -458,7 +461,7 @@ import StarRatingComponent from '/modules/StarRating.js';
         
     // Display current search status
     socket.on('emit_show_search_status', (status) => {
-      $('.image-search-status').html(status);
+      $('.image-search-status').text(status);
     });
 
     // Servers modal

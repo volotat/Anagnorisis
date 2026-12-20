@@ -79,7 +79,7 @@ function renderCustomData(fileData) { // Function for custom data rendering
     const data = document.createElement('p');
     data.style.wordBreak = 'break-all';
 
-    $(data).append('<b>Path:</b>&nbsp;' + fileData.file_path + '<br>');
+    $(data).append('<b>Path:</b>&nbsp;', document.createTextNode(fileData.file_path || ''), '<br>');
     // $(data).append('<b>Hash:</b>&nbsp;' + shortenHash(fileData.hash) + '<br>');
 
     // User Rating
@@ -119,7 +119,9 @@ function renderMarkdown(textContent) {
         return DOMPurify.sanitize(htmlContent);
     } catch (error) {
         console.error('Error parsing markdown:', error);
-        return `<p>Error rendering markdown: ${error.message}</p>`;
+        const p = document.createElement('p');
+        p.textContent = `Error rendering markdown: ${error.message}`;
+        return p.outerHTML;
     }
 }
 
@@ -342,7 +344,7 @@ $(document).ready(function() {
 
     // Display current search status
     socket.on('emit_show_search_status', (status) => {
-        $('.search-status').html(status);
+        $('.search-status').text(status);
     });
 
     // Servers modal

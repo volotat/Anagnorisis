@@ -91,9 +91,32 @@ COPY --from=builder /venv /venv
 ENV VENV_PATH=/venv
 ENV PATH="/venv/bin:$PATH"
 
+# Create a non-root user for running the application (default UID/GID 1000
+# matches typical Linux host ownership for mounted media/config volumes).
+ARG APP_UID=1000
+ARG APP_GID=1000
+RUN groupadd -g "${APP_GID}" anagnorisis \
+ && useradd -m -u "${APP_UID}" -g "${APP_GID}" -s /bin/bash anagnorisis
+
 WORKDIR /app
+
+# Bake application code into the image as root-owned (read-only to the non-root
+# runtime user) so the container never needs a read-write bind mount of the host
+# repository. Developers who want live code reload can layer docker-compose.dev.yaml.
+COPY app.py config.yaml README.md ./
+COPY src/ ./src/
+COPY modules/ ./modules/
+COPY static/ ./static/
+COPY wiki/ ./wiki/
+COPY anagnorisis_core/ ./anagnorisis_core/
+
+# Runtime writable mount points owned by the non-root user
+RUN mkdir -p /app/logs /app/models /mnt/project_config /mnt/media \
+ && chown -R anagnorisis:anagnorisis /app/logs /app/models /mnt/project_config /mnt/media
+
+USER anagnorisis
 
 # Expose the application port
 EXPOSE 5001
 
-CMD ["bash", "-c", "/venv/bin/python app.py > /app/logs/${CONTAINER_NAME:-container}_log.txt 2>&1"]
+CMD ["bash", "-c", "mkdir -p /app/logs && /venv/bin/python app.py > /app/logs/${CONTAINER_NAME:-container}_log.txt 2>&1"]

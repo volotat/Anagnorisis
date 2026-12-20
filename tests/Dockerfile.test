@@ -1,43 +1,16 @@
-# Use the lighter -base image
-FROM nvidia/cuda:12.4.0-base-ubuntu22.04
+# Thin test image layered directly on top of the production Anagnorisis image.
+# This avoids downloading a second 6 GB copy of CUDA/PyTorch/requirements and
+# guarantees tests run against the exact same environment that ships.
+#
+# Build the base image first (only needed once or when dependencies change):
+#   docker compose build
+# Then build this test layer (~2 seconds):
+#   docker compose -f tests/docker-compose.test.yml build
+ARG BASE_IMAGE=anagnorisis:cuda
+FROM ${BASE_IMAGE}
 
-# Set up environment
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PYTHONUNBUFFERED=1
+USER root
+RUN /venv/bin/pip install --no-cache-dir pytest colorama
+USER anagnorisis
 
-# Install Python, system dependencies, AND the required cuDNN library
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.10 \
-    python3.10-venv \
-    python3.10-dev \
-    python3-pip \
-    build-essential \
-    git \
-    libcudnn8 \
-    ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create a virtual environment
-RUN python3 -m venv /venv
-ENV PATH="/venv/bin:$PATH"
-
-# Set the working directory where the project will be mounted
-WORKDIR /app
-
-# Upgrade pip and install Python dependencies
-# We copy the requirements file to leverage Docker's build cache.
-COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip
-RUN pip install --no-cache-dir torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
-RUN pip install --no-cache-dir -r requirements.txt
-RUN pip install --no-cache-dir colorama pytest
-
-# The engine, installed as a package. Editable and from /app, which the test
-# compose bind-mounts, so the tests exercise the working tree while importing it
-# the same way any installed dependency would be. --no-deps keeps pip from
-# re-resolving torch and pulling a CUDA 13 build over the cu124 wheels above.
-COPY anagnorisis_core/ /app/anagnorisis_core/
-RUN pip install --no-cache-dir --no-deps -e /app/anagnorisis_core
-
-# Default command to start an interactive shell
 CMD ["bash"]

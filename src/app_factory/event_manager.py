@@ -1,8 +1,11 @@
 import datetime
+import math
 import xxhash
 import fs
 import src.db_models as db_models
 import anagnorisis_core.storage.virtual_file_system as vfs
+from anagnorisis_core.storage.file_paths import PathTraversalError
+from src.app_factory.security_manager import SecurityManager
 
 # --------------- Fast Soft-Hashing Mechanism -----------------
 # Content identity lives in the core, so the CLI, the annotator and the app
@@ -34,12 +37,30 @@ class EventManager:
 
         @socketio.on('emit_set_file_rating')
         def set_file_rating(data):
-            file_path = data['file_path']
-            file_rating = data['rating']
+            file_path = (data or {}).get('file_path')
+            file_rating = (data or {}).get('rating')
+            if not file_path or file_rating is None:
+                return {'error': 'Invalid rating payload'}
 
+            try:
+                authz = SecurityManager.authorize_path(
+                    app, file_path, allow_module_sidecars=True
+                )
+            except PathTraversalError as exc:
+                print(f"[Security] Blocked unauthorized rating target: {exc}")
+                return {'error': 'Forbidden'}
+
+            try:
+                numeric_rating = float(file_rating)
+                if not math.isfinite(numeric_rating) or numeric_rating < 0.0 or numeric_rating > 10.0:
+                    return {'error': 'Rating out of range'}
+            except (TypeError, ValueError):
+                return {'error': 'Invalid rating value'}
+
+            file_path = authz.normalized_url
             file_soft_hash = cls.get_file_soft_hash(file_path)
 
-            print('[AppFactory:FileManager] Set file rating:', file_path, file_rating)
+            print('[AppFactory:FileManager] Set file rating:', file_path, numeric_rating)
 
             files_db_item = db_models.FilesLibrary.query.filter_by(file_path=file_path).first()
 
@@ -49,7 +70,7 @@ class EventManager:
                     "hash": file_soft_hash,
                     "hash_algorithm": cls.soft_hash_algorithm,
                     "file_path": file_path,
-                    "user_rating": float(file_rating),
+                    "user_rating": numeric_rating,
                     "user_rating_date": datetime.datetime.now()
                 }
                 files_db_item = db_models.FilesLibrary(**files_data)
@@ -58,7 +79,7 @@ class EventManager:
             else:
                 files_db_item.hash = file_soft_hash
                 files_db_item.hash_algorithm = cls.soft_hash_algorithm
-                files_db_item.user_rating = float(file_rating)
+                files_db_item.user_rating = numeric_rating
                 files_db_item.user_rating_date = datetime.datetime.now()
                 db_models.db.session.commit()
 
@@ -68,4 +89,4 @@ class EventManager:
             # the score in the text it predicts.
             memory_system = getattr(app, 'memory_system', None)
             if memory_system is not None:
-                memory_system.save_memory(file_path, float(file_rating), soft_hash=file_soft_hash)
+                memory_system.save_memory(file_path, numeric_rating, soft_hash=file_soft_hash)

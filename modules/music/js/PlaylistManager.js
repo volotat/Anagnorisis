@@ -18,43 +18,47 @@ class PlaylistManager {
         let startIndex = Math.max(this.currentSongIndex - parseInt(this.MAX_SONGS_SHOWN / 2), 0);
         let playlistShown = this.playlist.slice(startIndex, startIndex + this.MAX_SONGS_SHOWN);
 
-        let playlistHtml = '';
+        const fragment = document.createDocumentFragment();
         playlistShown.forEach((item, index) => {
           // Get the song's real position in the full playlist
           let globalIndex = startIndex + index;
-      
-          // Highlight if it's the currently playing song
-          let isActiveClass = (globalIndex === this.currentSongIndex) ? 'is-active' : '';
-      
-          playlistHtml += /*html*/`
-            <a class="panel-block ${isActiveClass}" data-path="${item.file_path}" data-index="${globalIndex}">
-              <span class="panel-icon is-size-7">
-                <i class="fas fa-music" aria-hidden="true"></i>
-              </span>
-              ${item.base_name}
-            </a>
-          `;
+
+          const link = document.createElement('a');
+          link.className = 'panel-block' + (globalIndex === this.currentSongIndex ? ' is-active' : '');
+          link.dataset.path = item.file_path;
+          link.dataset.index = String(globalIndex);
+
+          const iconSpan = document.createElement('span');
+          iconSpan.className = 'panel-icon is-size-7';
+          const icon = document.createElement('i');
+          icon.className = 'fas fa-music';
+          icon.setAttribute('aria-hidden', 'true');
+          iconSpan.appendChild(icon);
+
+          link.appendChild(iconSpan);
+          link.appendChild(document.createTextNode(item.base_name));
+          fragment.appendChild(link);
         });
-      
+
         // Show how many songs are left if truncated
         if (this.playlist.length - startIndex - this.MAX_SONGS_SHOWN > 0) {
-          playlistHtml += /*html*/`
-            <a class="panel-block">
-              ${this.playlist.length - startIndex - this.MAX_SONGS_SHOWN} more songs...
-            </a>
-          `;
+          const more = document.createElement('a');
+          more.className = 'panel-block';
+          more.textContent = `${this.playlist.length - startIndex - this.MAX_SONGS_SHOWN} more songs...`;
+          fragment.appendChild(more);
         }
-      
-        // Insert the HTML into the panel
-        this.playlistElement.html(playlistHtml);
-  
+
+        // Insert the safely constructed DOM nodes into the panel
+        this.playlistElement.empty().append(fragment);
+
         // Add click event for each panel-block
         this.playlistElement.find('.panel-block').on('click', (event) => {
           console.log('clicked');
           // Parse the global index of the clicked song
-          if (!$(event.currentTarget).data('index')) return;
+          const rawIndex = $(event.currentTarget).attr('data-index');
+          if (rawIndex === undefined) return;
 
-          let clickedIndex = parseInt($(event.currentTarget).data('index'));
+          let clickedIndex = parseInt(rawIndex, 10);
           this.playSongAtIndex(clickedIndex);
         });
     }

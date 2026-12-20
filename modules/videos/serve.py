@@ -16,6 +16,9 @@ import send2trash
 from omegaconf import OmegaConf
 from flask import send_from_directory
 
+from anagnorisis_core.storage.file_paths import PathTraversalError
+from src.app_factory.security_manager import SecurityManager
+
 from anagnorisis_core.search.content_search import get_content_search
 from src.socket_events import CommonSocketEvents
 from src.file_manager import FileManager
@@ -105,6 +108,7 @@ class VideoModuleServer:
 
         # HLS streaming state
         self.active_transcodings = {}
+        self.MAX_ACTIVE_STREAMS = 4
 
     def initialize(self):
         """Main lifecycle hook to boot up the module."""
@@ -646,7 +650,8 @@ class VideoModuleServer:
                 "length": "N/A",
             }
 
-        input_params = data.copy()
+        _allowed = {'path', 'pagination', 'limit', 'text_query', 'seed', 'mode', 'order', 'temperature'}
+        input_params = {k: v for k, v in (data or {}).items() if k in _allowed}
         input_params.update({
             "filters": filters,
             "get_file_info": get_file_info,
@@ -654,15 +659,27 @@ class VideoModuleServer:
         return self.file_manager.get_files(**input_params)
 
     def handle_open_file_in_folder(self, file_path):
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
+        except PathTraversalError as exc:
+            print(f"[Security][VideoModuleServer] Blocked open_file_in_folder: {exc}")
+            return {'error': 'Forbidden'}
         import src.file_manager as file_manager
-        file_manager.open_file_in_folder(file_path)
+        file_manager.open_file_in_folder(authz.local_path)
 
     def handle_send_file_to_trash(self, file_path):
-        if os.path.isfile(file_path):
-            send2trash.send2trash(file_path)
-            print(f"File '{file_path}' sent to trash.")
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
+        except PathTraversalError as exc:
+            print(f"[Security][VideoModuleServer] Blocked unauthorized trash request: {exc}")
+            return {'error': 'Forbidden'}
+
+        local_path = authz.local_path
+        if os.path.isfile(local_path):
+            send2trash.send2trash(local_path)
+            print(f"File '{local_path}' sent to trash.")
         else:
-            print(f"Error: File '{file_path}' does not exist.")
+            print(f"Error: File '{local_path}' does not exist.")
 
     def handle_video_start_playing(self, data):
         """Records that a video started playing (updates last_played in VideosLibrary).
@@ -678,8 +695,15 @@ class VideoModuleServer:
             print('[VideoModuleServer] video_start_playing: no file_path provided, skipping.')
             return
 
-        file_hash = self.videos_search_engine.get_file_hash(file_path)
-        record = self._get_or_create_play_record(file_path, file_hash)
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path)
+        except PathTraversalError as exc:
+            print(f"[Security][VideoModuleServer] Blocked unauthorized video_start_playing: {exc}")
+            return {'error': 'Forbidden'}
+
+        canonical_path = authz.normalized_url
+        file_hash = self.videos_search_engine.get_file_hash(canonical_path)
+        record = self._get_or_create_play_record(canonical_path, file_hash)
         record.last_played = datetime.datetime.now()
         db_models.db.session.commit()
 
@@ -689,16 +713,36 @@ class VideoModuleServer:
 
     def handle_start_streaming(self, file_path):
         """Start streaming a video file. Returns {stream_id, stream_url}."""
-        # Resolve VFS URL → local path for FFmpeg
-        local_path, _temp = vfs.resolve_to_local_path(file_path)
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path)
+        except PathTraversalError as exc:
+            print(f"[Security][VideoModuleServer] Blocked unauthorized stream start: {exc}")
+            return {"error": "Forbidden"}
+
+        # Enforce a cap on concurrent FFmpeg transcodings (prevents CPU/disk DoS)
+        if len(self.active_transcodings) >= self.MAX_ACTIVE_STREAMS:
+            oldest_id = min(
+                self.active_transcodings,
+                key=lambda sid: self.active_transcodings[sid]['start_time'],
+            )
+            self._cleanup_transcoding(oldest_id)
+
+        # Resolve authorized VFS URL → local path for FFmpeg
+        local_path, temp_file = vfs.resolve_to_local_path(authz.normalized_url)
 
         if not os.path.isfile(local_path):
+            if temp_file and os.path.exists(temp_file):
+                try:
+                    os.unlink(temp_file)
+                except OSError:
+                    pass
             print(f"Error: File not found at {local_path}")
             return {"error": "File not found"}
 
         stream_id = str(uuid.uuid4())
         self.active_transcodings[stream_id] = {
             'path': local_path,
+            'temp_file': temp_file,
             'process': None,
             'start_time': time.time(),
         }
@@ -835,6 +879,12 @@ class VideoModuleServer:
                 print(f"Removed temp directory for stream {stream_id}")
             except Exception as e:
                 print(f"Error removing temp directory: {e}")
+
+        if entry.get('temp_file'):
+            try:
+                os.unlink(entry['temp_file'])
+            except OSError:
+                pass
 
         del self.active_transcodings[stream_id]
         print(f"Stream {stream_id} completely cleaned up")

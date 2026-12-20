@@ -4,8 +4,19 @@ logs/
 models/
 project_data/
 
+# User-specific configs & secrets — must NEVER be baked into the Docker image
+instances/
+docker-compose*.yaml
+docker-compose*.yml
+docker_commands.sh
+.env
+.env.*
+
 # Dev/repo artefacts
 .git/
+.vscode/
+.clockwerk/
+osfs:/
 __pycache__/
 *.pyc
 *.pyo

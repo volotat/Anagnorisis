@@ -6,8 +6,13 @@ can be passed to ``Scheduler``.
 """
 
 import os
+import fs
+from flask import current_app
 from omegaconf import OmegaConf
 import random
+
+from anagnorisis_core.storage.file_paths import PathTraversalError
+from src.app_factory.security_manager import SecurityManager
 
 # ---------------------------------------------------------------------------
 # .meta file handlers + full description handler
@@ -25,37 +30,86 @@ def register_meta_handlers(socketio, module_name, metadata_search):
 
     @socketio.on(f'{prefix}_get_external_metadata_file_content')
     def get_external_metadata_file_content(file_path):
-        metadata_file_path = file_path + ".meta"
+        try:
+            authz = SecurityManager.authorize_path(
+                current_app._get_current_object(),
+                file_path,
+                allow_module_sidecars=True,
+            )
+            meta_authz = SecurityManager.authorize_path(
+                current_app._get_current_object(),
+                authz.normalized_url + ".meta",
+                allow_module_sidecars=True,
+            )
+        except PathTraversalError as e:
+            print(f"[Security] Blocked unauthorized .meta read for {file_path}: {e}")
+            return {"content": "", "file_path": file_path, "error": "Forbidden"}
+
         content = ""
         try:
-            if os.path.exists(metadata_file_path):
-                with open(metadata_file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-            print(f"Read external metadata for {file_path}")
+            with fs.open_fs(meta_authz.base_url) as my_fs:
+                if my_fs.exists(meta_authz.path_in_fs):
+                    with my_fs.open(meta_authz.path_in_fs, 'rb') as f:
+                        content = f.read().decode('utf-8', errors='replace')
+            print(f"Read external metadata for {meta_authz.normalized_url}")
         except Exception as e:
             print(f"Error reading external metadata for {file_path}: {e}")
         return {"content": content, "file_path": file_path}
 
     @socketio.on(f'{prefix}_save_external_metadata_file_content')
     def save_external_metadata_file_content(data):
-        file_path = data['file_path']
-        metadata_content = data['metadata_content']
-        metadata_file_path = file_path + ".meta"
+        file_path = (data or {}).get('file_path', '')
+        metadata_content = (data or {}).get('metadata_content', '')
         try:
-            os.makedirs(os.path.dirname(metadata_file_path), exist_ok=True)
+            app_obj = current_app._get_current_object()
+            authz = SecurityManager.authorize_path(
+                app_obj,
+                file_path,
+                require_local=True,
+                allow_module_sidecars=True,
+            )
+            meta_authz = SecurityManager.authorize_path(
+                app_obj,
+                authz.normalized_url + ".meta",
+                require_local=True,
+                allow_module_sidecars=True,
+            )
+        except PathTraversalError as e:
+            print(f"[Security] Blocked unauthorized .meta write for {file_path}: {e}")
+            return {"error": "Forbidden"}
+
+        metadata_file_path = meta_authz.local_path
+        try:
+            # Parent directory must already exist inside the authorized root; do not
+            # create arbitrary nested directories from client input.
+            parent_dir = os.path.dirname(metadata_file_path)
+            if not os.path.isdir(parent_dir):
+                return {"error": "Parent directory does not exist"}
             with open(metadata_file_path, 'w', encoding='utf-8') as f:
-                f.write(metadata_content)
-            print(f"Saved metadata for {file_path}")
+                f.write(str(metadata_content))
+            print(f"Saved metadata for {authz.normalized_url}")
             # The sidecar is part of the description but not of its cache key
             # (stat-ing every .meta on every probe would mean a network call per
             # remote file), so the one place that knows it changed drops the
             # stale embedding here.
             metadata_search.invalidate(file_path)
+            return {"ok": True}
         except Exception as e:
             print(f"Error saving metadata for {file_path}: {e}")
+            return {"error": "Failed to save metadata"}
 
     @socketio.on(f'{prefix}_get_full_metadata_description')
     def get_full_metadata_description(file_path):
+        try:
+            SecurityManager.authorize_path(
+                current_app._get_current_object(),
+                file_path,
+                allow_module_sidecars=True,
+            )
+        except PathTraversalError as e:
+            print(f"[Security] Blocked unauthorized description read for {file_path}: {e}")
+            return {"content": "", "file_path": file_path, "error": "Forbidden"}
+
         content = metadata_search.generate_full_description(
             file_path, generate_desc_if_not_in_cache=False
         )

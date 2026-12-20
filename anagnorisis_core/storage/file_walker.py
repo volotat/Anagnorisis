@@ -19,6 +19,11 @@ import fs
 
 import anagnorisis_core.storage.virtual_file_system as vfs
 from anagnorisis_core.storage.caching import get_two_level_cache
+from anagnorisis_core.storage.file_paths import (
+    PathTraversalError,
+    authorize_vfs_path,
+    redact_url_credentials,
+)
 import logging
 
 logger = logging.getLogger("FileWalker")
@@ -71,9 +76,18 @@ class FileWalker:
         with self._availability_lock:
             self._availability[url] = available
 
+    def _allowed_root_urls(self) -> list[str]:
+        urls = []
+        for s in self.servers or ():
+            u = getattr(s, 'url', None) if not isinstance(s, dict) else s.get('url')
+            if u:
+                urls.append(u)
+        return urls
+
     def _resolve_server_from_path(self, path: str):
         for server in self.servers:
-            if path.startswith(server.url):
+            srv_url = getattr(server, 'url', None) if not isinstance(server, dict) else server.get('url')
+            if srv_url and path.startswith(srv_url):
                 return server
         return None
 
@@ -105,18 +119,18 @@ class FileWalker:
         """
         Return (files_in_dir, subdirs) for path using TwoLevelCache keyed by dir mtime.
         """
-
-        # 1. Check that the path is within one of the allowed roots
-        if not any(path.startswith(server.url) for server in self.servers):
-            logger.warning(f"Security check failed: {path} is not within allowed roots.")
-            return [], []
-
-        # 2. Resolve base_url and path_in_fs to avoid PyFilesystem's greedy URL parser
+        # 1. Authorize & canonicalize path BEFORE touching any filesystem (prevents
+        #    '..', symlink escapes, hidden directories, and SSRF to unconfigured roots).
         try:
-            base_url, path_in_fs = vfs.resolve_base_and_path_from_url(path)
-        except Exception as e:
-            logger.error(f"Error resolving path \"{path}\": {e}")
+            authz = authorize_vfs_path(path, self._allowed_root_urls())
+        except PathTraversalError as e:
+            logger.warning(f"Security check failed: {e}")
             return [], []
+
+        base_url = authz.base_url
+        path_in_fs = authz.path_in_fs
+        path = authz.normalized_url
+        real_root = os.path.realpath(vfs.resolve_base_and_path_from_url(authz.matched_root)[1]) if authz.is_local else None
 
         # Internal helper to perform the actual directory scanning on an open FS
         def _scan_fs(media_fs):
@@ -151,6 +165,14 @@ class FileWalker:
                     # for the annotator, write .meta files into it.
                     if e.name.startswith('.'):
                         continue
+                    # Never follow symlinks that point outside the allowed root
+                    if real_root is not None:
+                        cand_local = os.path.join(path_in_fs, e.name)
+                        if os.path.islink(cand_local):
+                            resolved = os.path.realpath(cand_local)
+                            if resolved != real_root and not resolved.startswith(real_root + os.sep):
+                                logger.warning(f"Skipping symlink escaping root: {cand_local}")
+                                continue
                     if e.is_file:
                         ext = os.path.splitext(e.name)[1].lower()
                         if not media_exts or ext in media_exts:
@@ -212,12 +234,15 @@ class FileWalker:
                     logger.error(f"Error walking root {server.url}: {e}")
             return all_files
 
-        # Handle a specific single root / subpath
+        # Handle a specific single root / subpath — authorize BEFORE opening any FS
         try:
-            base_url, _ = vfs.resolve_base_and_path_from_url(path)
-        except Exception as e:
-            logger.error(f"Error resolving path \"{path}\": {e}")
+            authz = authorize_vfs_path(path, self._allowed_root_urls())
+        except PathTraversalError as e:
+            logger.warning(f"Security check failed in walk: {e}")
             return []
+
+        base_url = authz.base_url
+        path = authz.normalized_url
 
         # If we don't have an active connection, open one at the top of the recursion
         if active_fs is None:
@@ -229,7 +254,7 @@ class FileWalker:
                 srv = self._resolve_server_from_path(path)
                 if srv:
                     self._update_availability(srv.url, False)
-                logger.error(f"Error opening filesystem connection for {path}: {e}")
+                logger.error(f"Error opening filesystem connection for {redact_url_credentials(path)}: {e}")
                 return []
 
         # We have an active connection! Perform the cached directory scan

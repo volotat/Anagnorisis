@@ -1,0 +1,16 @@
+# =============================================================================
+# Local development override — bind-mounts the repository into /app so code
+# edits take effect without rebuilding the Docker image.
+#
+# DO NOT use this file when sharing Anagnorisis on a LAN or over a tunnel:
+# mounting the whole repository exposes instances/, docker-compose.override.yaml,
+# and host source files inside the container.
+#
+# Usage (local development only):
+#   docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.dev.yaml up -d
+# =============================================================================
+
+services:
+  anagnorisis:
+    volumes:
+      - .:/app

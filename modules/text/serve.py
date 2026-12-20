@@ -16,6 +16,9 @@ import src.db_models as main_db_models
 import fs
 import anagnorisis_core.storage.virtual_file_system as vfs
 
+from flask import request
+from anagnorisis_core.storage.file_paths import PathTraversalError
+from src.app_factory.security_manager import SecurityManager
 from src.utils import SortingProgressCallback, EmbeddingGatheringCallback
 
 # -------------------------------------------------------------------------
@@ -376,7 +379,8 @@ class TextModuleServer:
                     "file_data": file_data,
                 }
 
-        input_params = data.copy()
+        _allowed = {'path', 'pagination', 'limit', 'text_query', 'seed', 'mode', 'order', 'temperature'}
+        input_params = {k: v for k, v in (data or {}).items() if k in _allowed}
         input_params.update({
             "filters": filters,
             "get_file_info": get_file_info,
@@ -386,41 +390,68 @@ class TextModuleServer:
     def handle_open_file(self, data):
         """Reads the content of a text file and sends it back to the frontend."""
 
-        file_path = data.get('file_path')
-        full_path = file_path
+        file_path = (data or {}).get('file_path')
+        sid = getattr(request, 'sid', None)
 
-        base_url, path_in_fs = vfs.resolve_base_and_path_from_url(file_path)
         try:
-            with fs.open_fs(base_url) as my_fs:
+            authz = SecurityManager.authorize_path(self.app, file_path)
+        except PathTraversalError as exc:
+            print(f"[Security][TextModuleServer] Blocked unauthorized file read: {exc}")
+            self.socketio.emit(
+                'emit_text_page_show_file_content',
+                {"content": "Access denied.", "file_path": file_path, "error": "Forbidden"},
+                room=sid,
+            )
+            return {"error": "Forbidden"}
+
+        try:
+            with fs.open_fs(authz.base_url) as my_fs:
                 # Read as binary and decode manually
-                with my_fs.open(path_in_fs, 'rb') as f:
+                with my_fs.open(authz.path_in_fs, 'rb') as f:
                     content_bytes = f.read()
                     content = content_bytes.decode('utf-8', errors='ignore')
-            self.socketio.emit('emit_text_page_show_file_content', {"content": content, "file_path": file_path})
+            self.socketio.emit(
+                'emit_text_page_show_file_content',
+                {"content": content, "file_path": file_path},
+                room=sid,
+            )
         except Exception as e:
-            print(f"[TextModuleServer] Error reading file: {full_path}: {e}")
-            self.socketio.emit('emit_text_page_show_file_content', {"content": "Error loading file.", "file_path": file_path}) # Error to frontend
+            print(f"[TextModuleServer] Error reading file: {authz.normalized_url}: {e}")
+            self.socketio.emit(
+                'emit_text_page_show_file_content',
+                {"content": "Error loading file.", "file_path": file_path},
+                room=sid,
+            )
 
     def handle_save_file(self, data):
         """Saves the content of a text file sent from the frontend."""
-        # TODO: Check if the file is writable and locally accessible before attempting to write.
-        # Otherwise, emit an error event back to the frontend.
+        file_path = (data or {}).get('file_path')
+        text_content = (data or {}).get('text_content')
+        if not isinstance(text_content, str):
+            return {"error": "Invalid text content"}
 
-        file_path = data.get('file_path')
-        text_content = data.get('text_content')
-        full_path = file_path
-
-        base_url, path_in_fs = vfs.resolve_base_and_path_from_url(file_path)
+        allowed_suffixes = tuple(self.cfg.text.media_formats) + ('.meta',)
         try:
-            with fs.open_fs(base_url) as my_fs:
+            authz = SecurityManager.authorize_path(
+                self.app,
+                file_path,
+                require_local=True,
+                allowed_suffixes=allowed_suffixes,
+            )
+        except PathTraversalError as exc:
+            print(f"[Security][TextModuleServer] Blocked unauthorized file write: {exc}")
+            return {"error": "Forbidden"}
+
+        try:
+            with fs.open_fs(authz.base_url) as my_fs:
                 # Open as binary 'wb' to write encoded text bytes safely
-                with my_fs.open(path_in_fs, 'wb') as f:
+                with my_fs.open(authz.path_in_fs, 'wb') as f:
                     f.write(text_content.encode('utf-8'))
-            print(f"[TextModuleServer] File saved: {full_path}") # Log success
-            # Optionally emit success event to frontend
+            print(f"[TextModuleServer] File saved: {authz.normalized_url}")
+            return {"ok": True}
         except Exception as e:
-            print(f"[TextModuleServer] Error saving file: {full_path}: {e}") # Log error
-            # Optionally emit error event to frontend
+            print(f"[TextModuleServer] Error saving file: {authz.normalized_url}: {e}")
+            return {"error": "Failed to save file"}
 
 
 # -------------------------------------------------------------------------

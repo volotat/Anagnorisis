@@ -1,7 +1,26 @@
 # Change History
 
-### Version 0.4.13 (01.12.2026)
+### Version 0.4.14 (21.12.2026)
 
+This release focuses on hardening Anagnorisis so it can be shared safely on a local network (and lays the groundwork for future multi-user support), along with making the test suite much easier to run.
+
+*  **Security & LAN Hardening:**
+    *   Live connections (WebSockets / Socket.IO) now enforce the same login and path safety checks as regular web pages, instead of bypassing them.
+    *   Cross-site WebSocket connections are now blocked by default so other open websites cannot talk to a running Anagnorisis instance on your network. If you intentionally connect from another origin, you can allow it with `ANAGNORISIS_CORS_ALLOWED_ORIGINS`.
+    *   Removed the hardcoded `secret!123` session key from `config.yaml`. A fresh random key is now generated automatically on startup unless you set your own via `ANAGNORISIS_SECRET_KEY` (or `main.flask_secret_key` in `config.yaml`) to keep logins alive across restarts.
+    *   Every module now checks file access through one shared rule set before touching disk or remote servers—blocking access outside configured media folders, hidden folders (such as `.git`), and symlinks pointing elsewhere.
+    *   Locked down served files so web-executable files in your library (like `.html`, `.svg`, or `.js`) download safely instead of running scripts in the browser, prevented module source files and YouTube `cookies.txt` from ever being exposed over HTTP, and fixed unsafe HTML rendering of filenames across the web UI.
+    *   When multiple browsers are connected at once, opening a file or running a search no longer broadcasts the response to other connected users. Concurrent video transcoding streams are now capped so a single client cannot exhaust CPU, and temporary files from remote videos are cleaned up properly.
+*  **Docker:**
+    *   The container now runs as a regular non-root user instead of `root`, with the application code baked read-only into the image and only `./models` and `./logs` mounted by default.
+    *   If you want live code reloading during local development, layer the new `docker-compose.dev.yaml` override instead of mounting the whole repo in production.
+*  **Testing:**
+    *   The Docker test image now builds directly on top of the main app image in a few seconds instead of downloading a separate copy of CUDA and PyTorch.
+    *   Added GPU model tests (`pytest -m gpu`) covering the embedder (including checking that CPU search queries match GPU-indexed vectors), the Gemma 4 descriptor, and the recommendation evaluator.
+    *   Added a single `./tests/run_tests.sh` helper (`fast`, `smoke`, `gpu`, `clean`, `all`), including an automated clean-install check (`./tests/run_tests.sh clean`) that builds and boots a fresh git export against an empty config folder—replacing the old manual duplicate-folder copy routine.
+
+
+### Version 0.4.13 (01.12.2026)
 *  **Core Describing:**
     *   Whether the describing model runs in 4-bit or full precision, and how much free video memory it waits for, are now decided automatically from the GPU instead of being fixed in the config. Both settings default to `auto`, and a number still overrides them.
     *   Cards where 4-bit loading does not work, such as AMD cards under ROCm, now fall back to full precision when they have enough memory, instead of failing to describe anything.

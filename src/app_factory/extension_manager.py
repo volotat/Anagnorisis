@@ -3,7 +3,7 @@ import time
 import traceback
 from importlib import import_module
 from contextlib import contextmanager
-from flask import render_template, render_template_string
+from flask import render_template
 from src.db_models import db
 from src.task_manager import TaskManager
 from src.socket_events import CommonSocketEvents
@@ -105,15 +105,13 @@ class ExtensionManager:
     def _create_real_route(ext_name, cfg, extension_names):
         """Returns the actual extension route function."""
         def extension_route():
-            with open(f'modules/{ext_name}/page.html', 'r') as f:
-                page_content = f.read()
-            page_template = """
-            {% extends "base.html"%}
-            {% block content %}
-            """ + page_content + """
-            {% endblock %}
-            """
-            return render_template_string(page_template, cfg=cfg, pages=extension_names, current_page=ext_name)
+            return render_template(
+                '_module_wrapper.html',
+                module_template=f'{ext_name}/page.html',
+                cfg=cfg,
+                pages=extension_names,
+                current_page=ext_name,
+            )
         return extension_route
 
     @staticmethod

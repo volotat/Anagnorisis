@@ -43,8 +43,9 @@ if not logger.handlers:
 # Path handling — including the traversal guard — lives in the core, so the
 # CLI and the annotator are protected by the same code as the web routes.
 from anagnorisis_core.storage.file_paths import (  # noqa: F401  (re-exported)
-    PathTraversalError, get_folder_structure, open_file_in_folder, resolve_subpath,
+    PathTraversalError, authorize_vfs_path, get_folder_structure, open_file_in_folder, resolve_subpath,
 )
+from src.app_factory.security_manager import SecurityManager
 
 
 # ----------------------------------------------------------------------------------
@@ -72,6 +73,7 @@ class FileManager:
         assert media_formats is not None and len(media_formats) > 0, "Media formats must be specified"
         assert db_schema is not None, "Database schema must be specified"
 
+        self.app = app
         self.media_directory = media_directory
         self.module_name = module_name
         self.media_formats = media_formats
@@ -411,26 +413,45 @@ class FileManager:
 
         start_time = time.time()
 
+        # Sanitize pagination bounds to prevent unbounded response/memory DoS
+        try:
+            pagination = max(0, int(pagination))
+        except (TypeError, ValueError):
+            pagination = 0
+        try:
+            limit = max(1, min(int(limit), 500))
+        except (TypeError, ValueError):
+            limit = 100
+
         if seed is not None:
             np.random.seed(int(seed))
 
+        # Allowed roots for this FileManager (app roots + module's own media_directory)
+        allowed_roots = SecurityManager.get_allowed_roots(self.app)
+        if self.media_directory and self.media_directory not in allowed_roots:
+            allowed_roots.append(self.media_directory)
 
-
-
-        # If path is not specified, use the media directory as default
-        #if path == "": 
-        #    path = os.path.realpath(self.media_directory)
-
-        # Directory Traversal Prevention ---
-        #resolve_subpath(self.media_directory, path)
         logger.debug(f"get_files path: {path}" + (" (Empty)" if path == "" else ""))
         
         current_path = self.resolve_media_path(path)
         logger.debug(f"get_files current_path: {current_path}")
 
+        # Authorize non-root directory paths BEFORE walking or opening any filesystem
+        if current_path != "/":
+            try:
+                authz_dir = authorize_vfs_path(current_path, allowed_roots)
+                current_path = authz_dir.normalized_url
+            except PathTraversalError as exc:
+                logger.warning(f"Blocked unauthorized get_files path: {exc}")
+                return {
+                    "files_data": [],
+                    "folder_path": "",
+                    "total_files": 0,
+                    "all_files_paths": [],
+                    "error": "Forbidden: path outside allowed roots",
+                }
+
         folder_path = current_path
-        # folder_path = os.path.relpath(current_path, os.path.join(self.media_directory, '..')) + os.path.sep
-        # logger.debug(f"get_files folder_path: {folder_path}")
 
         self.show_status(f"Searching for files in '{folder_path}'.")
 
@@ -445,9 +466,6 @@ class FileManager:
                 "all_files_paths": []
             }
 
-        # self.show_status(f"Gathering hashes for {len(all_files)} files.")
-        # all_hashes = self._get_all_hashes_with_progress(all_files)
-
         # Sort files by text or file query
         self.show_status(f"Sorting files by: \"{text_query}\"")
 
@@ -456,8 +474,18 @@ class FileManager:
             # use first word as filter name
             filter_name = text_query
 
+            # Only treat text_query as a file path if it is authorized inside allowed_roots
+            # (prevents SSRF or existence probing via arbitrary VFS URLs in search queries).
+            query_file_authorized = False
+            if text_query.lower().endswith(tuple(self.media_formats)):
+                try:
+                    authorize_vfs_path(text_query, allowed_roots)
+                    query_file_authorized = vfs.is_file_exists(text_query)
+                except PathTraversalError:
+                    query_file_authorized = False
+
             # If there is a file path used as a query, this file exists and within specified formats, sort files by similarity to that file
-            if vfs.is_file_exists(text_query) and text_query.lower().endswith(tuple(self.media_formats)):
+            if query_file_authorized:
                 if filters["by_file"] is not None:
                     scores = filters["by_file"](all_files, text_query)
             

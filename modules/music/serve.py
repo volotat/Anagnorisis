@@ -2,7 +2,11 @@ import os
 import datetime
 
 import numpy as np
+from flask import request
 from omegaconf import OmegaConf
+
+from anagnorisis_core.storage.file_paths import PathTraversalError
+from src.app_factory.security_manager import SecurityManager
 
 from anagnorisis_core.search.content_search import get_content_search
 from src.socket_events import CommonSocketEvents
@@ -659,7 +663,8 @@ class MusicModuleServer:
                 "length": convert_length(audiofile_data['duration']),
             }
 
-        input_params = data.copy()
+        _allowed = {'path', 'pagination', 'limit', 'text_query', 'seed', 'mode', 'order', 'temperature'}
+        input_params = {k: v for k, v in (data or {}).items() if k in _allowed}
         input_params.update({
             "filters": filters,
             "get_file_info": get_file_info,
@@ -668,16 +673,27 @@ class MusicModuleServer:
 
     def handle_get_song_details(self, data):
         """Returns detailed metadata + ratings for a single track."""
-        file_path = data.get('file_path', '')
-        audiofile_data = self.music_search_engine.get_metadata(file_path)
-        audiofile_data['hash'] = self.music_search_engine.get_file_hash(file_path)
+        file_path = (data or {}).get('file_path', '')
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path)
+        except PathTraversalError as exc:
+            print(f"[Security][MusicModuleServer] Blocked unauthorized song details request: {exc}")
+            return {'error': 'Forbidden'}
 
-        files_item = main_db_models.FilesLibrary.query.filter_by(file_path=file_path).first()
+        canonical_path = authz.normalized_url
+        audiofile_data = self.music_search_engine.get_metadata(canonical_path)
+        audiofile_data['hash'] = self.music_search_engine.get_file_hash(canonical_path)
+
+        files_item = main_db_models.FilesLibrary.query.filter_by(file_path=canonical_path).first()
         audiofile_data['user_rating'] = files_item.user_rating if files_item else None
         audiofile_data['model_rating'] = files_item.model_rating if files_item else None
         audiofile_data['file_path'] = file_path
 
-        self.socketio.emit('emit_music_page_show_song_details', audiofile_data)
+        self.socketio.emit(
+            'emit_music_page_show_song_details',
+            audiofile_data,
+            room=getattr(request, 'sid', None),
+        )
 
     def handle_set_play_rate(self, data):
         """Increments full_play_count or skip_count when a song ends / is skipped."""
@@ -689,9 +705,16 @@ class MusicModuleServer:
         if file_path is None:
             return
 
-        print('[MusicModuleServer] Set song play rate:', file_path, skip_score_change)
-        file_hash = self.music_search_engine.get_file_hash(file_path)
-        song = self._get_or_create_play_record(file_path, file_hash)
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path)
+        except PathTraversalError as exc:
+            print(f"[Security][MusicModuleServer] Blocked unauthorized play rate update: {exc}")
+            return {'error': 'Forbidden'}
+
+        canonical_path = authz.normalized_url
+        print('[MusicModuleServer] Set song play rate:', canonical_path, skip_score_change)
+        file_hash = self.music_search_engine.get_file_hash(canonical_path)
+        song = self._get_or_create_play_record(canonical_path, file_hash)
 
         if skip_score_change == 1:
             song.full_play_count = (song.full_play_count or 0) + 1
@@ -711,33 +734,51 @@ class MusicModuleServer:
             return
 
         file_path = data.get('file_path')
-        file_hash = self.music_search_engine.get_file_hash(file_path)
-        song = self._get_or_create_play_record(file_path, file_hash)
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path)
+        except PathTraversalError as exc:
+            print(f"[Security][MusicModuleServer] Blocked unauthorized song_start_playing: {exc}")
+            return {'error': 'Forbidden'}
+
+        canonical_path = authz.normalized_url
+        file_hash = self.music_search_engine.get_file_hash(canonical_path)
+        song = self._get_or_create_play_record(canonical_path, file_hash)
 
         song.last_played = datetime.datetime.now()
         db_models.db.session.commit()
 
     def handle_get_path_to_media_folder(self, data=None):
-        self.socketio.emit('emit_music_page_show_path_to_media_folder', self.cfg.music.media_directory)
+        self.socketio.emit(
+            'emit_music_page_show_path_to_media_folder',
+            self.cfg.music.media_directory,
+            room=getattr(request, 'sid', None),
+        )
 
     def handle_update_path_to_media_folder(self, new_path):
-        self.cfg.music.media_directory = new_path
-        self.media_directory = new_path
-
-        # Update the configuration file on disk
-        config_path = os.path.join(self.app_root_folder, 'Anagnorisis-app', 'config.yaml')
         try:
-            with open(config_path, 'w') as file:
-                OmegaConf.save(self.cfg, file)
-        except Exception as e:
-            print(f"[MusicModuleServer] Failed to persist config update: {e}")
+            authz = SecurityManager.authorize_path(self.app, new_path)
+        except PathTraversalError as exc:
+            print(f"[Security][MusicModuleServer] Blocked media folder update outside allowed roots: {exc}")
+            return {'error': 'Forbidden'}
 
-        self.socketio.emit('emit_music_page_show_path_to_media_folder', self.cfg.music.media_directory)
+        self.cfg.music.media_directory = authz.normalized_url
+        self.media_directory = authz.normalized_url
+
+        self.socketio.emit(
+            'emit_music_page_show_path_to_media_folder',
+            self.cfg.music.media_directory,
+            room=getattr(request, 'sid', None),
+        )
 
     def handle_open_file_in_folder(self, file_path):
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
+        except PathTraversalError as exc:
+            print(f"[Security][MusicModuleServer] Blocked open_file_in_folder: {exc}")
+            return {'error': 'Forbidden'}
         # Reuse the shared implementation in src.file_manager
         import src.file_manager as file_manager
-        file_manager.open_file_in_folder(file_path)
+        file_manager.open_file_in_folder(authz.local_path)
 
 
 # -------------------------------------------------------------------------

@@ -1,7 +1,21 @@
 main:
   host: 0.0.0.0
   port: 5001
-  flask_secret_key: secret!123 # Does not matter when Flask is run locally
+
+  # Optional Flask secret key used to sign session cookies (which keep
+  # authenticated HTTP and Socket.IO/WebSocket sessions valid).
+  #
+  # Leave commented out to auto-generate a fresh, cryptographically secure
+  # 256-bit key on every startup (safe default; users simply re-authenticate
+  # after a server restart).
+  #
+  # Only set this if you want sessions to survive server restarts. Use at least
+  # 32 random bytes (64 hex characters), e.g.:
+  #   python3 -c "import secrets; print(secrets.token_hex(32))"
+  # For shared/LAN deployments, prefer setting the ANAGNORISIS_SECRET_KEY
+  # environment variable instead of putting secrets in this file.
+  # flask_secret_key: "replace-with-64-hex-chars-from-secrets-token-hex-32"
+  
   project_config_directory: /mnt/project_config
 # Each module declares which media types it shows; the extensions themselves and
 # the zero-shot tag vocabularies live in media_types/ (see media_types.yaml).

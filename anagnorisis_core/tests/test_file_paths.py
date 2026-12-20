@@ -21,7 +21,14 @@ import pytest
 from pathlib import Path
 from urllib.parse import unquote
 
-from anagnorisis_core.storage.file_paths import resolve_subpath, PathTraversalError, get_folder_structure
+from anagnorisis_core.storage.file_paths import (
+    AuthorizedPath,
+    PathTraversalError,
+    authorize_vfs_path,
+    get_folder_structure,
+    redact_url_credentials,
+    resolve_subpath,
+)
 
 
 # ===========================================================================
@@ -151,6 +158,160 @@ class TestGetFolderStructure:
         result = get_folder_structure(str(tmp_path), media_extensions=['.jpg'])
         assert 'animals' in result['subfolders']
         assert result['subfolders']['animals']['num_files'] == 1
+
+
+# ===========================================================================
+# authorize_vfs_path & redact_url_credentials
+# ===========================================================================
+
+class TestAuthorizeVfsPath:
+    def test_valid_local_file_allowed(self, tmp_path):
+        media = tmp_path / 'media'
+        pic = media / 'images' / 'cat.jpg'
+        pic.parent.mkdir(parents=True)
+        pic.write_bytes(b'jpeg')
+
+        res = authorize_vfs_path(f'osfs://{pic}', [f'osfs://{media}/'])
+        assert isinstance(res, AuthorizedPath)
+        assert res.is_local is True
+        assert res.local_path == str(pic)
+
+    def test_valid_remote_file_allowed(self):
+        roots = ['osfs:///mnt/media/', 'webdav://192.168.1.10:6001/']
+        res = authorize_vfs_path('webdav://192.168.1.10:6001/music/song.mp3', roots)
+        assert res.is_local is False
+        assert res.base_url == 'webdav://192.168.1.10:6001/'
+        assert res.path_in_fs == '/music/song.mp3'
+
+    def test_unconfigured_remote_protocol_rejected(self):
+        roots = ['osfs:///mnt/media/']
+        for bad in (
+            'ftp://evil.example/file.txt',
+            'smb://192.168.1.1/share/secret.txt',
+            'webdav://192.168.1.10:6001/file.txt',
+            'ssh://192.168.1.1/etc/passwd',
+        ):
+            with pytest.raises(PathTraversalError):
+                authorize_vfs_path(bad, roots)
+
+    def test_directory_prefix_confusion_blocked(self, tmp_path):
+        media = tmp_path / 'media'
+        secret = tmp_path / 'media_secret'
+        media.mkdir()
+        secret.mkdir()
+        target = secret / 'private.txt'
+        target.write_text('top secret')
+
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(f'osfs://{target}', [f'osfs://{media}/'])
+
+    def test_dotdot_traversal_blocked(self, tmp_path):
+        media = tmp_path / 'media'
+        media.mkdir()
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(f'osfs://{media}/../../etc/passwd', [f'osfs://{media}/'])
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(f'osfs://{media}/%2e%2e/secret.txt', [f'osfs://{media}/'])
+
+    def test_hidden_file_and_hidden_directory_blocked(self, tmp_path):
+        media = tmp_path / 'media'
+        (media / '.git').mkdir(parents=True)
+        (media / '.git' / 'config').write_text('[core]')
+        (media / '.env').write_text('SECRET=1')
+
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(f'osfs://{media}/.git/config', [f'osfs://{media}/'])
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(f'osfs://{media}/.env', [f'osfs://{media}/'])
+
+    def test_symlink_escaping_root_blocked(self, tmp_path):
+        media = tmp_path / 'media'
+        outside = tmp_path / 'outside'
+        media.mkdir()
+        outside.mkdir()
+        secret = outside / 'secret.txt'
+        secret.write_text('secret')
+
+        link = media / 'leak.txt'
+        try:
+            link.symlink_to(secret)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symlinks not supported on this platform")
+
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(f'osfs://{link}', [f'osfs://{media}/'])
+
+    def test_symlink_inside_same_root_allowed(self, tmp_path):
+        media = tmp_path / 'media'
+        media.mkdir()
+        real_file = media / 'real.jpg'
+        real_file.write_bytes(b'ok')
+        link = media / 'alias.jpg'
+        try:
+            link.symlink_to(real_file)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symlinks not supported on this platform")
+
+        res = authorize_vfs_path(f'osfs://{link}', [f'osfs://{media}/'])
+        assert res.is_local is True
+
+    def test_require_local_rejects_remote_url(self):
+        roots = ['webdav://192.168.1.10:6001/']
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path('webdav://192.168.1.10:6001/note.txt', roots, require_local=True)
+
+    def test_allowed_suffixes_blocks_cookies_allows_sidecars(self, tmp_path):
+        mod_dir = tmp_path / 'modules' / 'YouTube'
+        mod_dir.mkdir(parents=True)
+        (mod_dir / 'cookies.txt').write_text('# Netscape')
+        (mod_dir / 'abc12345678.link.preview.jpg').write_bytes(b'jpg')
+
+        suffixes = ('.link', '.preview.jpg', '.meta')
+        with pytest.raises(PathTraversalError):
+            authorize_vfs_path(
+                f'osfs://{mod_dir}/cookies.txt',
+                [f'osfs://{tmp_path}/modules/'],
+                allowed_suffixes=suffixes,
+            )
+
+        res = authorize_vfs_path(
+            f'osfs://{mod_dir}/abc12345678.link.preview.jpg',
+            [f'osfs://{tmp_path}/modules/'],
+            allowed_suffixes=suffixes,
+        )
+        assert res.local_path.endswith('.preview.jpg')
+
+    def test_redact_url_credentials(self):
+        assert redact_url_credentials('webdav://alice:s3cret@192.168.1.5:6001/media') == 'webdav://***@192.168.1.5:6001/media'
+        assert redact_url_credentials('osfs:///mnt/media/cat.jpg') == 'osfs:///mnt/media/cat.jpg'
+
+    def test_file_walker_blocks_dotdot_and_escaping_symlinks(self, tmp_path):
+        from types import SimpleNamespace
+        from anagnorisis_core.storage.file_walker import FileWalker
+
+        media = tmp_path / 'media'
+        outside = tmp_path / 'outside'
+        cache_dir = tmp_path / 'cache'
+        media.mkdir()
+        outside.mkdir()
+        (media / 'safe.jpg').write_bytes(b'ok')
+        secret = outside / 'secret.jpg'
+        secret.write_bytes(b'secret')
+        link = media / 'escaped.jpg'
+        try:
+            link.symlink_to(secret)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symlinks not supported on this platform")
+
+        walker = FileWalker([SimpleNamespace(name='Local', url=f'osfs://{media}/')], str(cache_dir))
+
+        # Traversal with '..' inside allowed prefix must return empty
+        assert walker.walk(f'osfs://{media}/../outside', {'.jpg'}) == []
+
+        # Normal walk returns only safe.jpg and skips the escaping symlink
+        found = walker.walk(f'osfs://{media}/', {'.jpg'})
+        assert len(found) == 1
+        assert found[0].endswith('/safe.jpg')
 
 
 if __name__ == '__main__':

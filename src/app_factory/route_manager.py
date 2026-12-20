@@ -5,11 +5,16 @@ from flask import render_template, send_from_directory, abort, send_file, reques
 from markdown.extensions.codehilite import CodeHiliteExtension
 from pymdownx.arithmatex import ArithmatexExtension
 from .extension_manager import ExtensionManager
+from .security_manager import SecurityManager
 
 import mimetypes
 import fs
-import anagnorisis_core.storage.virtual_file_system as vfs
-from fs.path import abspath, normpath, basename
+from fs.path import basename
+from anagnorisis_core.storage.file_paths import (
+    PathTraversalError,
+    redact_url_credentials,
+    resolve_subpath,
+)
 
 class FSFileWrapper:
     """
@@ -92,129 +97,108 @@ class RouteManager:
                 html = markdown.markdown(markdown_text, extensions=markdown_extensions)
             return render_template('wiki.html', content=html, cfg=app.cfg, pages=extension_names, current_page='wiki')
 
+        ALLOWED_MODULE_ASSET_EXTS = frozenset({
+            '.js', '.mjs', '.css', '.map',
+            '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp',
+            '.woff', '.woff2', '.ttf',
+        })
+
+        # Active web/script file types served from /files/ must download as
+        # attachments with a sandbox CSP so they can never execute JS in our origin.
+        ACTIVE_WEB_EXTS = frozenset({
+            '.html', '.htm', '.xhtml', '.svg', '.svgz', '.xml', '.js', '.mjs', '.swf',
+        })
+
         @app.route('/wiki/<page_name>')
         def page_wiki(page_name):
-            # Assume your Markdown files are in a folder named 'wiki'
-            file_path = os.path.join(app.root_folder, 'wiki', f'{page_name}')
-            if os.path.exists(file_path):
-                with open(file_path, 'r') as file:
-                    markdown_text = file.read()
-                    html = markdown.markdown(markdown_text, extensions=markdown_extensions)
-            else:
-                html = '<p>Page not found</p>'
+            wiki_dir = os.path.join(app.root_folder, 'wiki')
+            html = '<p>Page not found</p>'
+            if page_name.lower().endswith('.md'):
+                try:
+                    file_path = resolve_subpath(wiki_dir, page_name)
+                    if file_path.is_file():
+                        with open(file_path, 'r', encoding='utf-8') as file:
+                            markdown_text = file.read()
+                            html = markdown.markdown(markdown_text, extensions=markdown_extensions)
+                except PathTraversalError:
+                    abort(403)
             return render_template('wiki.html', content=html, cfg=app.cfg, pages=extension_names, current_page='wiki')
 
-        # ---- SERVING FILES FROM PAGES FOLDER ----
+        # ---- SERVING FRONTEND ASSETS FROM MODULES FOLDER ----
         @app.route('/modules/<path:filename>')
         @app.auth_decorator
         def custom_static(filename):
+            # Only serve browser assets (never Python source files or YAML configs)
+            parts = [p for p in filename.replace('\\', '/').split('/') if p]
+            if any(p.startswith('.') for p in parts):
+                abort(403)
+            _, ext = os.path.splitext(filename.lower())
+            if ext not in ALLOWED_MODULE_ASSET_EXTS:
+                abort(403)
             return send_from_directory(os.path.join(app.root_folder, 'modules'), filename)
 
         # ---------------- SERVING FILES FROM MNT WITH SECURITY CHECKS ----------------
-
-        # We want to allow the web application access to all necessary files mounted by user.
-        # IMPORTANT! High security vulnerability, there should be a filter that allows to look only to a specific files, i.e:
-        #   * For files from 'mnt/media' folder - probably all the files, but this need to be thought through carefully
-        #   * For files from 'mnt/project_config/modules' - probably only .link, .preview.jpg and .meta files.
-        #   No other file types or folders should ever be served in the web, to avoid db leakage and stuff like that. 
-        #   Also need a path traversal check as well
-
-        # This eventually should be the only point of access to the mounted files from the web application, and all extensions should use this route to access their files, to ensure we have a single point of control and monitoring for security.
-        
-        # 1. Pre-calculate absolute, resolved base paths.
-        # Using .resolve() ensures we have the canonical absolute paths of the directories.
-        # This prevents directory-prefix attacks (e.g., matching /mnt/media_backup instead of /mnt/media)
-        # BASE_MNT_DIR = Path('/mnt').resolve()
-        # MEDIA_DIR = (BASE_MNT_DIR / 'media').resolve()
-        # MODULES_DIR = (BASE_MNT_DIR / 'project_config' / 'modules').resolve()
-
-        ALLOWED_MODULE_SUFFIXES = ('.link', '.preview.jpg', '.meta')
-
-        def _collect_allowed_roots():
-            """All roots the web client is permitted to read from.
-
-            Always includes the local media folder; any user-configured remote
-            server (app.user_cfg.servers) is appended as well.
-            """
-            allowed_roots = ['osfs:///mnt/media/']
-
-            if hasattr(app, 'user_cfg') and app.user_cfg and hasattr(app.user_cfg, 'servers'):
-                user_servers = app.user_cfg.servers or []
-                print(f"[ROUTE MANAGER] List of allowed servers: {user_servers}")
-                for srv in user_servers:
-                    srv_url = srv.get('url') if hasattr(srv, 'get') else getattr(srv, 'url', None)
-                    if srv_url:
-                        allowed_roots.append(srv_url.rstrip('/') + '/')
-
-            return allowed_roots
-
-        def _is_authorized(normalized_url, file_name):
-            """Default-deny authorization. Two rules:
-              A. Inside the media folder or any configured server root (no dotfiles).
-              B. Inside the project_config/modules folder, but only for sidecar files
-                 (.link / .preview.jpg / .meta).
-            """
-            # Rule A: media folder or any configured remote server
-            if any(normalized_url.startswith(root) for root in _collect_allowed_roots()):
-                # Block hidden dotfiles (like .git, .env) inside media
-                return not file_name.startswith('.')
-
-            # Rule B: project_config/modules — only the sidecar suffixes are exposed
-            if normalized_url.startswith('osfs:///mnt/project_config/modules/'):
-                # .endswith handles double extensions like '.preview.jpg' correctly
-                return file_name.endswith(ALLOWED_MODULE_SUFFIXES)
-
-            return False
+        #
+        # Single point of access for web clients reading mounted files:
+        #   * Files inside '/mnt/media' (or configured remote servers) — allowed,
+        #     excluding dotfiles, hidden directories (.git, .env, .ssh), and symlinks
+        #     pointing outside the root.
+        #   * Files inside '/mnt/project_config/modules' — strictly limited to sidecar
+        #     files (.link, .preview.jpg, .preview.png, .meta) so DB files, cookies,
+        #     and configs are never served over HTTP.
+        # All path checks run in SecurityManager.authorize_path() BEFORE fs.open_fs().
 
         @app.route('/files/<path:filename>')
         def serve_any_file(filename):
-            # 1. Security: block null-byte injections immediately
-            if '\0' in filename:
-                print(f"[SECURITY WARNING] Null byte detected in filename: {filename}")
-                abort(400)
-
+            # 1. Authorize and canonicalize BEFORE opening any filesystem
+            #    (defeats SSRF via VFS openers, symlink escapes, hidden dirs,
+            #    and 404-vs-403 existence oracles).
             try:
-                # 2. Secure path resolution via the VFS helper.
-                #    Parses protocol/authority/path cleanly and normalizes the inner path
-                #    (normpath + abspath) to defeat traversal/escape attempts.
-                base_url, path_in_fs = vfs.resolve_base_and_path_from_url(filename)
-                clean_path_in_fs = abspath(normpath(path_in_fs))
-                # Reconstruct the canonical URL with the correct number of slashes
-                normalized_url = vfs.join_fs_url(base_url, clean_path_in_fs)
-            except Exception:
-                print(f"[SECURITY WARNING] Path resolution failed for URL: {filename}")
-                abort(400)
+                authz = SecurityManager.authorize_path(
+                    app,
+                    filename,
+                    allow_module_sidecars=True,
+                )
+            except PathTraversalError as exc:
+                print(f"[SECURITY WARNING] Unauthorized /files/ access blocked: {exc}")
+                abort(403)
 
-            # 3. Open the filesystem and verify the resource exists and is a file
+            base_url = authz.base_url
+            clean_path_in_fs = authz.path_in_fs
+
+            # 2. Open the authorized filesystem and verify the resource exists and is a file
             try:
                 my_fs = fs.open_fs(base_url)
                 info = my_fs.getinfo(clean_path_in_fs, namespaces=['details'])
             except fs.errors.ResourceNotFound:
-                print(f"[SECURITY WARNING] Attempt to access non-existent file: {filename}")
+                try:
+                    my_fs.close()
+                except Exception:
+                    pass
+                print(f"[SECURITY WARNING] Attempt to access non-existent file: {redact_url_credentials(filename)}")
                 abort(404)
             except Exception as e:
-                print(f"[WARNING] Unexpected error while opening filesystem for: {filename}. Error: {e}")
+                print(f"[WARNING] Unexpected error while opening filesystem for: {redact_url_credentials(filename)}. Error: {e}")
                 abort(400)
 
             if not info.is_file:
                 my_fs.close()
-                print(f"[SECURITY WARNING] Attempt to access a non-file path: {filename}")
+                print(f"[SECURITY WARNING] Attempt to access a non-file path: {redact_url_credentials(filename)}")
                 abort(404)
 
-            # 4. Authorization (default deny)
-            file_name = basename(clean_path_in_fs)
-            if not _is_authorized(normalized_url, file_name):
-                my_fs.close()
-                print(f"[SECURITY WARNING] Unauthorized access attempt out of bounds: {filename}")
-                abort(403)
-
-            # 5. Serve the file with HTTP Range support (audio seeking/scrubbing).
+            # 3. Serve the file with HTTP Range support (audio seeking/scrubbing).
             #    Werkzeug's send_file only auto-detects size for real paths / BytesIO — for a
             #    stream object it passes complete_length=None to make_conditional, so Range
             #    requests are silently ignored and the browser can't seek. We fix that by
             #    re-running make_conditional with the known size (from the FS Info), which lets
             #    Werkzeug parse the Range header, emit 206 + Content-Range + Accept-Ranges,
             #    and wrap the stream so it seeks to the requested offset.
+            #    Active web/script types (.html, .svg, .js, .xml) are forced to download
+            #    with a sandbox CSP so they can never execute JS inside our origin.
+            file_name = basename(clean_path_in_fs)
+            _, ext = os.path.splitext(file_name.lower())
+            is_active_web = ext in ACTIVE_WEB_EXTS
+
             try:
                 f = my_fs.open(clean_path_in_fs, 'rb')
                 wrapper = FSFileWrapper(my_fs, f, size=info.size)
@@ -226,7 +210,11 @@ class RouteManager:
                     download_name=file_name,
                     mimetype=mimetype,
                     last_modified=last_modified,
+                    as_attachment=is_active_web,
                 )
+                rv.headers['X-Content-Type-Options'] = 'nosniff'
+                if is_active_web:
+                    rv.headers['Content-Security-Policy'] = 'sandbox'
                 # size is mandatory for Range processing; re-run conditional handling with it.
                 if info.size:
                     rv.make_conditional(request, accept_ranges=True, complete_length=info.size)

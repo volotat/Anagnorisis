@@ -5,7 +5,11 @@ import traceback
 
 import numpy as np
 import send2trash
+from flask import request
 from omegaconf import OmegaConf
+
+from anagnorisis_core.storage.file_paths import PathTraversalError
+from src.app_factory.security_manager import SecurityManager
 
 from anagnorisis_core.search.content_search import get_content_search
 from src.socket_events import CommonSocketEvents
@@ -529,7 +533,8 @@ class ImageModuleServer:
                 "file_data": file_data,
             }
 
-        input_params = data.copy()
+        _allowed = {'path', 'pagination', 'limit', 'text_query', 'seed', 'mode', 'order', 'temperature'}
+        input_params = {k: v for k, v in (data or {}).items() if k in _allowed}
         input_params.update({
             "filters": filters,
             "get_file_info": get_file_info,
@@ -542,27 +547,53 @@ class ImageModuleServer:
         Handles conflict resolution via numeric suffixes, moves associated
         .meta sidecars, and reports progress/errors back to the client.
         """
+        sid = getattr(request, 'sid', None)
         try:
-            files = data['files']
-            target_folder = data['target_folder']
+            files = (data or {}).get('files') or []
+            target_folder = (data or {}).get('target_folder', '')
 
             if not files:
-                self.socketio.emit('emit_images_page_show_error', {'message': 'No files selected to move.'})
+                self.socketio.emit(
+                    'emit_images_page_show_error',
+                    {'message': 'No files selected to move.'},
+                    room=sid,
+                )
                 return
 
+            try:
+                target_authz = SecurityManager.authorize_path(self.app, target_folder)
+            except PathTraversalError as exc:
+                print(f"[Security][ImageModuleServer] Blocked unauthorized move target: {exc}")
+                self.socketio.emit(
+                    'emit_images_page_show_error',
+                    {'message': 'Access denied: target folder is outside allowed roots.'},
+                    room=sid,
+                )
+                return {'error': 'Forbidden'}
+
             import fs as _fs
-            target_base_url, target_path_in_fs = vfs.resolve_base_and_path_from_url(target_folder)
+            target_base_url = target_authz.base_url
+            target_path_in_fs = target_authz.path_in_fs
 
             moved_count = 0
             errors = []
 
             for idx, file_path in enumerate(files):
                 try:
-                    self.cse.show_search_status(f"Moving file {idx + 1}/{len(files)}: {os.path.basename(file_path)}")
+                    src_authz = SecurityManager.authorize_path(self.app, file_path)
+                    src_base_url = src_authz.base_url
+                    src_path_in_fs = src_authz.path_in_fs
+                    base_name = os.path.basename(src_path_in_fs)
+                    if not base_name or base_name.startswith('.'):
+                        raise PathTraversalError(f"Invalid filename: {file_path}")
 
-                    src_base_url, src_path_in_fs = vfs.resolve_base_and_path_from_url(file_path)
-                    base_name = os.path.basename(file_path)
+                    self.cse.show_search_status(f"Moving file {idx + 1}/{len(files)}: {base_name}")
+
                     dest_path_in_fs = _fs.path.join(target_path_in_fs, base_name)
+                    # Verify destination file stays inside allowed roots too (defeats symlink target)
+                    SecurityManager.authorize_path(
+                        self.app, vfs.join_fs_url(target_base_url, dest_path_in_fs)
+                    )
 
                     # Open both source and target filesystems
                     with _fs.open_fs(src_base_url) as src_fs, _fs.open_fs(target_base_url) as dest_fs:
@@ -600,7 +631,7 @@ class ImageModuleServer:
                         main_db_models.db.session.commit()
 
                 except Exception as e:
-                    errors.append(f"{os.path.basename(file_path)}: {str(e)}")
+                    errors.append(f"{os.path.basename(str(file_path))}: {str(e)}")
                     print(f"Error moving {file_path}: {e}")
 
             result_message = f"Successfully moved {moved_count} file(s)"
@@ -613,7 +644,7 @@ class ImageModuleServer:
                 'total_count': len(files),
                 'errors': errors,
                 'message': result_message
-            })
+            }, room=sid)
             self.cse.show_search_status(result_message)
 
         except Exception as e:
@@ -621,55 +652,79 @@ class ImageModuleServer:
             traceback.print_exc()
             self.socketio.emit('emit_images_page_show_error', {
                 'message': f"Critical error while moving files: {str(e)}"
-            })
+            }, room=sid)
 
     def handle_open_file_in_folder(self, file_path):
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
+        except PathTraversalError as exc:
+            print(f"[Security][ImageModuleServer] Blocked open_file_in_folder: {exc}")
+            return {'error': 'Forbidden'}
         import src.file_manager as file_manager
-        file_manager.open_file_in_folder(file_path)
+        file_manager.open_file_in_folder(authz.local_path)
 
     def handle_send_file_to_trash(self, file_path):
-        if os.path.isfile(file_path):
-            send2trash.send2trash(file_path)
-            print(f"File '{file_path}' sent to trash.")
+        try:
+            authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
+        except PathTraversalError as exc:
+            print(f"[Security][ImageModuleServer] Blocked unauthorized trash request: {exc}")
+            return {'error': 'Forbidden'}
+
+        local_path = authz.local_path
+        if os.path.isfile(local_path):
+            send2trash.send2trash(local_path)
+            print(f"File '{local_path}' sent to trash.")
         else:
-            print(f"Error: File '{file_path}' does not exist.")
+            print(f"Error: File '{local_path}' does not exist.")
 
     def handle_send_files_to_trash(self, files):
-        for file_path in files:
+        for file_path in (files or ()):
             self.handle_send_file_to_trash(file_path)
 
     def handle_get_path_to_media_folder(self, data=None):
-        self.socketio.emit('emit_images_page_show_path_to_media_folder', self.cfg.images.media_directory)
+        self.socketio.emit(
+            'emit_images_page_show_path_to_media_folder',
+            self.cfg.images.media_directory,
+            room=getattr(request, 'sid', None),
+        )
 
     def handle_update_path_to_media_folder(self, new_path):
-        self.cfg.images.media_directory = new_path
-        self.media_directory = new_path
-
-        config_path = os.path.join(self.app_root_folder, 'Anagnorisis-app', 'config.yaml')
         try:
-            with open(config_path, 'w') as file:
-                OmegaConf.save(self.cfg, file)
-        except Exception as e:
-            print(f"[ImageModuleServer] Failed to persist config update: {e}")
+            authz = SecurityManager.authorize_path(self.app, new_path)
+        except PathTraversalError as exc:
+            print(f"[Security][ImageModuleServer] Blocked media folder update outside allowed roots: {exc}")
+            return {'error': 'Forbidden'}
 
-        self.socketio.emit('emit_images_page_show_path_to_media_folder', self.cfg.images.media_directory)
+        self.cfg.images.media_directory = authz.normalized_url
+        self.media_directory = authz.normalized_url
+
+        self.socketio.emit(
+            'emit_images_page_show_path_to_media_folder',
+            self.cfg.images.media_directory,
+            room=getattr(request, 'sid', None),
+        )
 
     def handle_get_image_metadata(self, file_path):
         """Reads the content of the .meta file associated with an image (VFS-aware)."""
+        sid = getattr(request, 'sid', None)
         content = ""
         try:
-            base_url, path_in_fs = vfs.resolve_base_and_path_from_url(file_path + '.meta')
+            authz = SecurityManager.authorize_path(self.app, file_path)
+            meta_authz = SecurityManager.authorize_path(self.app, authz.normalized_url + '.meta')
             import fs as _fs
-            with _fs.open_fs(base_url) as my_fs:
-                if my_fs.exists(path_in_fs):
-                    with my_fs.open(path_in_fs, 'rb') as f:
+            with _fs.open_fs(meta_authz.base_url) as my_fs:
+                if my_fs.exists(meta_authz.path_in_fs):
+                    with my_fs.open(meta_authz.path_in_fs, 'rb') as f:
                         content = f.read().decode('utf-8', errors='ignore')
+        except PathTraversalError as exc:
+            print(f"[Security][ImageModuleServer] Blocked unauthorized metadata read: {exc}")
+            return {'error': 'Forbidden'}
         except Exception as e:
             print(f"Error reading metadata for {file_path}: {e}")
 
         self.socketio.emit('emit_images_page_show_image_metadata_content', {
             "content": content, "file_path": file_path
-        })
+        }, room=sid)
 
 
 # -------------------------------------------------------------------------

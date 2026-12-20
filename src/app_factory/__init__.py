@@ -35,7 +35,9 @@ def create_app(root_folder):
 
     # 2. Initialize Flask App & SocketIO
     app = Flask(__name__, template_folder='../../modules', static_folder='../../static')
-    app.config['SECRET_KEY'] = cfg.main.flask_secret_key
+    app.config['SECRET_KEY'] = SecurityManager.resolve_secret_key(
+        cfg.main.get('flask_secret_key')
+    )
     
     # Attach shared configuration securely to the app instance to prevent variable-passing.
     app.cfg = cfg
@@ -43,11 +45,18 @@ def create_app(root_folder):
     app.paths = paths
     app.root_folder = root_folder
 
-    socketio = SocketIO(app, cors_allowed_origins="*", path="/socket.io")
+    # Default cors_allowed_origins=None enforces strict same-origin matching in Engine.IO
+    # (blocking Cross-Site WebSocket Hijacking). Override via ANAGNORISIS_CORS_ALLOWED_ORIGINS.
+    socketio = SocketIO(
+        app,
+        cors_allowed_origins=SecurityManager.get_cors_allowed_origins(),
+        manage_session=False,
+        path="/socket.io",
+    )
 
     # 3. Initialize Sub-Systems (Strict execution order is maintained here)
     # Each manager binds its specific logic exclusively via the app instance.
-    SecurityManager.init_app(app)
+    SecurityManager.init_app(app, socketio)
     DatabaseManager.init_app(app)
     ExtensionManager.init_models(app) # Must happen before db creation!
     DatabaseManager.create_and_migrate(app)
