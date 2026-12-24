@@ -41,8 +41,8 @@ class LogStreamer:
                 f.seek(self.last_read_position)
                 new_lines = f.read()
                 if new_lines:
-                    # Emit the new content to all clients
-                    self.socketio.emit('log_update', {'data': new_lines})
+                    # Emit server logs ONLY to authenticated Admin clients
+                    self.socketio.emit('log_update', {'data': new_lines}, room='admins')
                 self.last_read_position = f.tell()
         except Exception as e:
             print(f"Error reading log file: {e}")

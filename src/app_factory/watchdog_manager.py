@@ -19,9 +19,13 @@ class WatchdogManager:
 
         @socketio.on('connect')
         def handle_connect():
-            """Send full log history and current module loading status to a client when they connect."""
-            # Send log history
-            log_streamer.send_history(request.sid)
+            """Send full log history (Admin only) and current module loading status on connect."""
+            from src.user_context import get_current_user
+            user = get_current_user()
+
+            # Send log history ONLY to Admin users
+            if user is not None and getattr(user, 'can_view_logs', False):
+                log_streamer.send_history(request.sid)
             
             # Send current module loading statuses
             module_statuses = CommonSocketEvents.get_all_module_statuses()

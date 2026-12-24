@@ -68,7 +68,23 @@ def app_and_client(tmp_path_factory):
         cm.ConfigManager.setup = classmethod(original)
 
     app.config['TESTING'] = True
-    return app, app.test_client()
+    app.config['WTF_CSRF_ENABLED'] = False
+
+    # Create an initial admin user and sign in so every protected GET route
+    # is exercised (and also verify /setup is reachable before any user exists).
+    client = app.test_client()
+    r_setup = client.get('/setup', follow_redirects=False)
+    assert r_setup.status_code == 200, f'/setup returned {r_setup.status_code}'
+
+    from src.user_manager import create_initial_admin, create_session
+    from src.app_factory.security_manager import SESSION_TOKEN_KEY
+    with app.app_context():
+        admin = create_initial_admin('smokeadmin', 'smoke-pass-1234', app=app)
+        raw_token = create_session(admin)
+    with client.session_transaction() as sess:
+        sess[SESSION_TOKEN_KEY] = raw_token
+
+    return app, client
 
 
 def _get_routes(app):

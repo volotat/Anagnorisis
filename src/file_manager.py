@@ -46,6 +46,7 @@ from anagnorisis_core.storage.file_paths import (  # noqa: F401  (re-exported)
     PathTraversalError, authorize_vfs_path, get_folder_structure, open_file_in_folder, resolve_subpath,
 )
 from src.app_factory.security_manager import SecurityManager
+from src.user_context import get_current_user, normalize_root_url
 
 
 # ----------------------------------------------------------------------------------
@@ -202,39 +203,37 @@ class FileManager:
 
         return updated
 
-    def get_unrated_files(self, evaluator_hash: str | None = None) -> list[str]:
-        """Walk all files and return full paths of files that need rating.
+    def get_unrated_files(
+        self,
+        evaluator_hash: str | None = None,
+        *,
+        user_id: int | None = None,
+        allowed_roots: list[str] | None = None,
+    ) -> list[str]:
+        """Walk all files (or *allowed_roots*) and return full paths of files
+        that need rating for *user_id*.
 
-        A file needs rating if its hash has no DB row, or its DB row has
-        model_rating IS NULL, or its model_hash doesn't match evaluator_hash
-        (i.e. the model was updated).
+        A file needs rating if its hash has no DB row for this user, or its DB
+        row has model_rating IS NULL, or its model_hash doesn't match
+        evaluator_hash (i.e. the user's model was updated).
 
         Returns:
             List of full file paths that are unrated or stale-rated.
         """
-        logger.info(f"[FileManager] Checking for unrated files with evaluator hash: {evaluator_hash}")
+        logger.info(f"[FileManager] Checking for unrated files with evaluator hash: {evaluator_hash} (user_id={user_id})")
 
         # self.sync_file_paths()
 
-        all_files = self._walk_files_cached("/", set(self.media_formats))
+        if allowed_roots is not None:
+            all_files = self._walk_roots(allowed_roots, set(self.media_formats))
+        else:
+            all_files = self._walk_files_cached("/", set(self.media_formats))
         if not all_files:
             return []
         
         logger.info(f"[FileManager] Found {len(all_files)} files in media directory.")
 
-        # all_hashes = [self.engine.get_file_hash(f) for f in all_files]
-
-        # # First occurrence wins for duplicate hashes (e.g. identical files)
-        # hash_to_full: dict[str, str] = {}
-        # for h, f in zip(all_hashes, all_files):
-        #     if h is not None and h not in hash_to_full:
-        #         hash_to_full[h] = f
-
-        # disk_hashes = list(hash_to_full.keys())
-        # if not disk_hashes:
-        #     return []
-
-        # Find which files are already rated with the current model
+        # Find which files are already rated with the current model for this user
         rated_paths: list[str] = []
         stale_paths: list[str] = []
         BATCH = 500
@@ -246,6 +245,8 @@ class FileManager:
                 FilesLibrary.file_path.in_(batch),
                 FilesLibrary.model_rating.isnot(None),
             )
+            if user_id is not None:
+                q_current = q_current.filter(FilesLibrary.user_id == user_id)
             if evaluator_hash is not None:
                 q_current = q_current.filter(FilesLibrary.model_hash == evaluator_hash)
             rated_paths.extend(row.file_path for row in q_current.all())
@@ -257,6 +258,8 @@ class FileManager:
                     FilesLibrary.model_rating.isnot(None),
                     FilesLibrary.model_hash != evaluator_hash,
                 )
+                if user_id is not None:
+                    q_stale = q_stale.filter(FilesLibrary.user_id == user_id)
                 stale_paths.extend(row.file_path for row in q_stale.all())
 
         # Create list of new files that are not in the DB at all 
@@ -295,6 +298,49 @@ class FileManager:
     #     folders['name'] = main_folder_name
 
     #     return {"folders": folders, "folder_path": folder_path}
+
+    def _is_module_storage_manager(self) -> bool:
+        """True when this FileManager manages a shared extension folder under project_config/modules/."""
+        if not self.media_directory:
+            return False
+        try:
+            norm_media = normalize_root_url(self.media_directory)
+            mod_root = SecurityManager.get_module_storage_root(self.app)
+            return norm_media.startswith(mod_root)
+        except Exception:
+            return False
+
+    def _get_effective_roots(self, user) -> list[str]:
+        """Return the exact VFS roots *user* may browse through this FileManager."""
+        if user is None or not getattr(user, 'is_authenticated', False):
+            return []
+        is_admin = bool(getattr(user, 'is_admin', False))
+
+        if self._is_module_storage_manager():
+            norm_media = normalize_root_url(self.media_directory)
+            if is_admin:
+                return [norm_media]
+            # Non-admin users see ONLY granted folders inside this extension's shared storage
+            all_grants = SecurityManager.get_allowed_roots(
+                self.app, user=user, include_module_roots=True
+            )
+            scoped = []
+            for g in all_grants:
+                if g.startswith(norm_media):
+                    scoped.append(g)
+                elif norm_media.startswith(g):
+                    scoped.append(norm_media)
+            return list(dict.fromkeys(scoped))
+
+        allowed_roots = SecurityManager.get_allowed_roots(self.app, user=user)
+        if is_admin and self.media_directory:
+            try:
+                norm_media = normalize_root_url(self.media_directory)
+                if norm_media not in allowed_roots:
+                    allowed_roots.append(norm_media)
+            except ValueError:
+                pass
+        return allowed_roots
 
     def get_folders(self, path = ""):
         # Determine the active folder path
@@ -365,14 +411,30 @@ class FileManager:
             "subfolders": []
         }
 
-        # Populate the first level (servers) dynamically using allowed roots
-        for server in self.servers:
-            display_name = server.name
-            server_node = _build_tree_node(display_name, server.url, "server")
+        user = get_current_user()
+        if user is not None and getattr(user, 'is_admin', False) and not self._is_module_storage_manager():
+            # Admin sees all configured storage servers and their full trees
+            for server in self.servers:
+                display_name = server.name
+                server_node = _build_tree_node(display_name, server.url, "server")
+                server_node["is_available"] = self._walker.availability(server.url)
+                root_node["subfolders"].append(server_node)
+        else:
+            # Non-admin users (and shared extension FileManagers) ONLY see the
+            # exact folder roots permitted for this user and module.
+            allowed_roots = self._get_effective_roots(user)
+            if active_path != "/" and allowed_roots:
+                try:
+                    authorize_vfs_path(active_path, allowed_roots)
+                except PathTraversalError:
+                    active_path = "/"
+            elif not allowed_roots:
+                active_path = "/"
 
-            server_node["is_available"] = self._walker.availability(server.url)
-
-            root_node["subfolders"].append(server_node)
+            for grant_url in allowed_roots:
+                label = os.path.basename(grant_url.rstrip('/')) or grant_url
+                grant_node = _build_tree_node(label, grant_url, "folder")
+                root_node["subfolders"].append(grant_node)
 
         return {"folders": root_node, "folder_path": active_path}
     
@@ -405,6 +467,22 @@ class FileManager:
     def _walk_files_cached(self, path: str, media_exts: set[str]) -> list[str]:
         return self._walker.walk(path, media_exts, status_callback=self.show_status)
 
+    def _walk_roots(self, roots: list[str], media_exts: set[str]) -> list[str]:
+        """Walk multiple authorized root URLs and return deduplicated file paths."""
+        seen = set()
+        collected: list[str] = []
+        for root in roots:
+            try:
+                files = self._walk_files_cached(root, media_exts)
+            except Exception as exc:
+                logger.warning(f"Could not walk root {root}: {exc}")
+                continue
+            for fp in files:
+                if fp not in seen:
+                    seen.add(fp)
+                    collected.append(fp)
+        return collected
+
     def get_files(self, path = "", pagination = 0, limit = 100, text_query = None, seed = None, filters: dict = {}, get_file_info = None, mode = 'file-name', order = 'most-relevant', temperature = 0):
 
         if self.media_directory is None:
@@ -426,15 +504,29 @@ class FileManager:
         if seed is not None:
             np.random.seed(int(seed))
 
-        # Allowed roots for this FileManager (app roots + module's own media_directory)
-        allowed_roots = SecurityManager.get_allowed_roots(self.app)
-        if self.media_directory and self.media_directory not in allowed_roots:
-            allowed_roots.append(self.media_directory)
+        # Allowed roots for the current user (Admin gets server roots or this
+        # extension's storage_dir; non-admin users strictly get ONLY their granted folders).
+        user = get_current_user()
+        is_admin = bool(user and getattr(user, 'is_admin', False))
+        allowed_roots = self._get_effective_roots(user)
 
         logger.debug(f"get_files path: {path}" + (" (Empty)" if path == "" else ""))
-        
-        current_path = self.resolve_media_path(path)
+
+        if (not is_admin or self._is_module_storage_manager()) and (not path or path == "/"):
+            # Empty path or "/" means "all of MY granted folders in this module"
+            current_path = "/" if not is_admin else (allowed_roots[0] if allowed_roots else "/")
+        else:
+            current_path = self.resolve_media_path(path)
         logger.debug(f"get_files current_path: {current_path}")
+
+        if not allowed_roots:
+            self.show_status("No folders have been granted to your account yet.", force=True)
+            return {
+                "files_data": [],
+                "folder_path": "",
+                "total_files": 0,
+                "all_files_paths": [],
+            }
 
         # Authorize non-root directory paths BEFORE walking or opening any filesystem
         if current_path != "/":
@@ -455,7 +547,10 @@ class FileManager:
 
         self.show_status(f"Searching for files in '{folder_path}'.")
 
-        all_files = self._walk_files_cached(current_path, self.media_formats)
+        if current_path == "/" and not is_admin:
+            all_files = self._walk_roots(allowed_roots, set(self.media_formats))
+        else:
+            all_files = self._walk_files_cached(current_path, self.media_formats)
 
         if len(all_files) == 0:
             self.show_status(f"No files found in '{folder_path}'.")

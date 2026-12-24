@@ -91,18 +91,20 @@
         <p class=" has-text-centered" id="selected_files_counter">0 files selected</p>
       </div>
     </div>
-    <!-- Move all selected files into another folder button -->
+    {% if can_write_files %}
+    <!-- Move all selected files into another folder button (Admin only) -->
     <div class="field">
       <div class="control">
         <button class="button is-info is-fullwidth" id="move_selected_files">Move</button>
       </div>
     </div>
-    <!-- Delete all selected files button -->
+    <!-- Delete all selected files button (Admin only) -->
     <div class="field">
       <div class="control">
         <button class="button is-danger is-fullwidth" id="delete_selected_files">Delete</button>
       </div>
     </div>
+    {% endif %}
     <!-- Undo all selections-->
     <div class="field">
       <div class="control">

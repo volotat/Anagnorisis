@@ -47,15 +47,18 @@ class MemorySystem:
     """
 
     def __init__(self, cfg, cache_path, memory_path, models_folder,
-                 personal_models_path, task_manager):
+                 personal_models_path, task_manager, app=None):
         self.cfg = cfg
         self.cache_path = cache_path
         self.memory_path = memory_path
         self.models_folder = models_folder
         self.personal_models_path = personal_models_path
         self._task_manager = task_manager
+        self._app = app
 
-        os.makedirs(self.memory_path, exist_ok=True)
+        # Do not force-create legacy project_config/memory/ on fresh multi-user
+        # installs; per-user memory directories under project_config/users/<username>/memory/
+        # are created on demand when a user is created or rates a file.
 
         # Models are NOT loaded here — this constructor must return instantly so
         # the Flask server can start and show the loading page immediately. Heavy
@@ -163,18 +166,20 @@ class MemorySystem:
             except Exception:
                 pass
 
-    def _memory_file_path(self, soft_hash, when=None):
+    def _memory_file_path(self, soft_hash, when=None, *, memory_dir=None):
+        base_dir = memory_dir or self.memory_path
         date_folder = (when or datetime.date.today()).isoformat()
-        folder = os.path.join(self.memory_path, date_folder)
+        folder = os.path.join(base_dir, date_folder)
         os.makedirs(folder, exist_ok=True)
         return os.path.join(folder, f"{soft_hash}.md")
 
-    def _memory_file_exists(self, soft_hash):
+    def _memory_file_exists(self, soft_hash, *, memory_dir=None):
         """True if any dated folder already holds <soft_hash>.md."""
-        if not os.path.isdir(self.memory_path):
+        base_dir = memory_dir or self.memory_path
+        if not os.path.isdir(base_dir):
             return False
         target = f"{soft_hash}.md"
-        for entry in os.scandir(self.memory_path):
+        for entry in os.scandir(base_dir):
             if entry.is_dir() and os.path.exists(os.path.join(entry.path, target)):
                 return True
         return False
@@ -191,9 +196,10 @@ class MemorySystem:
     # Public entry point (always a background task)
     # ------------------------------------------------------------------
 
-    def save_memory(self, file_path, rating, soft_hash=None):
+    def save_memory(self, file_path, rating, soft_hash=None, *, memory_dir=None, username=None):
         """Enqueue a background task that writes (or refreshes) the memory .md
-        for ``file_path``. Returns immediately so the caller is never blocked.
+        for ``file_path`` into *memory_dir* (``project_config/users/<username>/memory/``).
+        Returns immediately so the caller is never blocked.
 
         The ``rating`` is stored as the first line of the .md so training can
         parse it cheaply without any DB join, then strip it before embedding so
@@ -209,9 +215,12 @@ class MemorySystem:
                 print(f"[MemorySystem] Could not compute soft hash for {file_path}: {exc}")
                 return
 
+        target_memory_dir = memory_dir or self.memory_path
+        label_suffix = f" ({username})" if username else ""
+
         def _task(ctx):
             ctx.check()
-            ctx.update(0.0, f'Building memory for {os.path.basename(file_path)}')
+            ctx.update(0.0, f'Building memory for {os.path.basename(file_path)}{label_suffix}')
             try:
                 text = self.build_memory_text(file_path, soft_hash, rating)
             except FileNotFoundError:
@@ -220,11 +229,14 @@ class MemorySystem:
             except Exception as exc:
                 print(f"[MemorySystem] build_memory_text failed for {file_path}: {exc}")
                 text = self._minimal_memory_text(file_path, soft_hash, rating, note=f"build error: {exc}")
-            self._write_atomic(self._memory_file_path(soft_hash), text)
-            ctx.update(1.0, f'Memory written for {os.path.basename(file_path)}')
+            self._write_atomic(
+                self._memory_file_path(soft_hash, memory_dir=target_memory_dir),
+                text,
+            )
+            ctx.update(1.0, f'Memory written for {os.path.basename(file_path)}{label_suffix}')
 
         self._task_manager.submit(
-            f'Write memory: {soft_hash[:8]}', _task
+            f'Write memory: {soft_hash[:8]}{label_suffix}', _task
         )
 
     def _minimal_memory_text(self, file_path, soft_hash, rating, note=None):
@@ -249,12 +261,17 @@ class MemorySystem:
 
     def migrate_db_ratings_to_memory(self, ctx):
         """Write a memory .md for every FilesLibrary row with a user_rating that
-        does not already have one. Idempotent: skips hashes that already have a
-        memory file.
+        does not already have one inside its owning user's memory folder.
+        Idempotent: skips hashes that already have a memory file for that user.
         """
         import src.db_models as db_models
+        from src.user_context import get_user_paths
 
         try:
+            users_by_id = {u.id: u for u in db_models.User.query.all()}
+            if not users_by_id:
+                print("[MemorySystem] No users created yet; deferring DB-to-memory migration until /setup.")
+                return
             rows = db_models.FilesLibrary.query.filter(
                 db_models.FilesLibrary.user_rating.isnot(None)
             ).all()
@@ -267,18 +284,23 @@ class MemorySystem:
             print("[MemorySystem] No rated files to migrate.")
             return
 
-        print(f"[MemorySystem] Migrating up to {total} rated files to memory.")
+        print(f"[MemorySystem] Migrating up to {total} rated files to per-user memory.")
         migrated = 0
         for i, row in enumerate(rows):
             ctx.check()
             ctx.update((i + 1) / total, f'Migrating {i + 1}/{total}')
 
+            owner = users_by_id.get(getattr(row, 'user_id', None))
+            if owner is None:
+                continue
+            user_memory_dir = get_user_paths(owner, app=self._app, create=True).memory
+
             soft_hash = row.hash
             file_path = row.file_path
             if not soft_hash or not file_path:
                 continue
-            if self._memory_file_exists(soft_hash):
-                continue  # already captured
+            if self._memory_file_exists(soft_hash, memory_dir=user_memory_dir):
+                continue  # already captured for this user
 
             try:
                 text = self.build_memory_text(file_path, soft_hash, row.user_rating)
@@ -291,7 +313,10 @@ class MemorySystem:
             # Date the memory folder by when the user actually rated the file,
             # not by today, so the chronological memory history reflects reality.
             rating_date = row.user_rating_date.date() if row.user_rating_date else None
-            self._write_atomic(self._memory_file_path(soft_hash, when=rating_date), text)
+            self._write_atomic(
+                self._memory_file_path(soft_hash, when=rating_date, memory_dir=user_memory_dir),
+                text,
+            )
             migrated += 1
 
         print(f"[MemorySystem] Migration complete — {migrated} memory files written.")

@@ -6,6 +6,7 @@ from markdown.extensions.codehilite import CodeHiliteExtension
 from pymdownx.arithmatex import ArithmatexExtension
 from .extension_manager import ExtensionManager
 from .security_manager import SecurityManager
+from src.user_context import get_allowed_module_names, get_current_user
 
 import mimetypes
 import fs
@@ -62,11 +63,10 @@ class RouteManager:
     @classmethod
     def init_app(cls, app):
         extension_names = ExtensionManager.get_extension_names(app.root_folder)
+        app.extension_names = list(extension_names)
         
         # Core pages shown first in a fixed order; auto-discovered extras go after a divider
         CORE_PAGE_ORDER = ['files', 'images', 'music', 'text', 'videos', 'train']
-        core_pages = [p for p in CORE_PAGE_ORDER if p in extension_names]
-        extra_pages = [p for p in extension_names if p not in CORE_PAGE_ORDER]
 
         markdown_extensions = [
             'tables',
@@ -85,8 +85,21 @@ class RouteManager:
 
         @app.context_processor
         def inject_nav_pages():
-            """Make core_pages and extra_pages available in every template."""
-            return dict(core_pages=core_pages, extra_pages=extra_pages)
+            """Make user-scoped nav pages and user capabilities available in every template."""
+            user = get_current_user()
+            allowed_names = get_allowed_module_names(app, user, extension_names)
+            core_pages = [p for p in CORE_PAGE_ORDER if p in allowed_names]
+            extra_pages = [p for p in allowed_names if p not in CORE_PAGE_ORDER]
+            return dict(
+                core_pages=core_pages,
+                extra_pages=extra_pages,
+                current_user=user,
+                is_admin=bool(user and getattr(user, 'is_admin', False)),
+                can_write_files=bool(user and getattr(user, 'can_write_files', False)),
+                can_edit_meta=bool(user and getattr(user, 'can_edit_meta', False)),
+                can_view_task_manager=bool(user and getattr(user, 'can_view_task_manager', False)),
+                can_view_logs=bool(user and getattr(user, 'can_view_logs', False)),
+            )
 
         # ---- WIKI PAGE FUNCTIONALITY ----
         @app.route('/')

@@ -1,19 +1,30 @@
-import hashlib
-import hmac
 import inspect
 import os
 import secrets
 from functools import wraps
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
-from flask import Response, abort, request, session
-from flask_socketio import ConnectionRefusedError
+from flask import Response, abort, redirect, request, session, url_for
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_login import LoginManager
+from flask_socketio import ConnectionRefusedError, join_room
+from flask_wtf.csrf import CSRFProtect
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from anagnorisis_core.storage.file_paths import (
     AuthorizedPath,
     PathTraversalError,
     authorize_vfs_path,
 )
+from src.user_context import (
+    get_current_user,
+    get_project_config_dir,
+    get_user_allowed_roots,
+    normalize_root_url,
+    set_request_user,
+)
+from src.user_manager import has_any_users, resolve_session
 
 
 # ---------------------------------------------------------------------------
@@ -31,6 +42,9 @@ NON_PATH_PAYLOAD_KEYS = frozenset({'text_content', 'metadata_content', 'content'
 
 # Socket.IO events whose bare string payload is raw data rather than a path.
 NON_PATH_SOCKET_EVENTS = frozenset({'emit_import_database_csv'})
+
+# Session cookie key holding the raw 256-bit server-side session token.
+SESSION_TOKEN_KEY = '_anag_session_token'
 
 
 def decode_path_value(value: str, max_rounds: int = 3) -> str:
@@ -111,6 +125,34 @@ def find_dangerous_value(values):
     return None
 
 
+def is_safe_redirect_target(target: str | None) -> bool:
+    """Allow only local relative paths for post-login ?next= redirects."""
+    if not target or not isinstance(target, str):
+        return False
+    parsed = urlsplit(target)
+    if parsed.scheme or parsed.netloc:
+        return False
+    if not target.startswith('/') or target.startswith('//'):
+        return False
+    if '\\' in target:
+        return False
+    return True
+
+
+def _wants_html_redirect() -> bool:
+    """True when an unauthenticated HTTP request should redirect to /login or /setup."""
+    if request.method != 'GET':
+        return False
+    if request.path.startswith(('/files/', '/youtube_files/', '/api/', '/socket.io')):
+        return False
+    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        return False
+    accept = (request.headers.get('Accept') or '').lower()
+    if 'application/json' in accept and 'text/html' not in accept:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # WSGI Middleware guarding /socket.io BEFORE Engine.IO handles the request
 # ---------------------------------------------------------------------------
@@ -126,14 +168,13 @@ class _SocketIOSecurityMiddleware:
     """
 
     def __init__(self, wsgi_app, flask_app, socketio_path, *,
-                 auth_active, is_authenticated_fn, unauthorized_response_fn):
+                 resolve_user_fn, unauthorized_response_fn):
         self._wsgi_app = wsgi_app
         self._flask_app = flask_app
         cleaned = '/' + socketio_path.strip('/')
         self._bare_path = cleaned
         self._prefix_path = cleaned + '/'
-        self._auth_active = auth_active
-        self._is_authenticated = is_authenticated_fn
+        self._resolve_user = resolve_user_fn
         self._unauthorized_response = unauthorized_response_fn
 
     def _is_socketio_path(self, path: str | None) -> bool:
@@ -158,8 +199,9 @@ class _SocketIOSecurityMiddleware:
                         resp = Response("Forbidden: invalid path.", status=403)
                         return resp(environ, start_response)
 
-                    # 2. Authentication check (Basic Auth header OR signed session cookie)
-                    if self._auth_active and not self._is_authenticated(allow_session_cookie=True):
+                    # 2. Server-side session authentication check
+                    user = self._resolve_user()
+                    if user is None:
                         print(f"[Security] Blocked unauthenticated Socket.IO {method} request: {path}")
                         resp = self._unauthorized_response()
                         return resp(environ, start_response)
@@ -172,8 +214,9 @@ class _SocketIOSecurityMiddleware:
 # ---------------------------------------------------------------------------
 
 class SecurityManager:
-    """Manages Authentication, CORS origin policy, and Path-Traversal Guards
-    across both standard Flask HTTP routes and Flask-SocketIO traffic.
+    """Manages multi-user session authentication, CSRF, rate limiting, CORS
+    origin policy, per-user path authorization, and path-traversal guards across
+    both Flask HTTP routes and Flask-SocketIO traffic.
     """
 
     @classmethod
@@ -218,46 +261,34 @@ class SecurityManager:
     ALLOWED_MODULE_SIDECAR_SUFFIXES = ('.link', '.preview.jpg', '.preview.png', '.meta')
 
     @classmethod
-    def get_allowed_roots(cls, app, *, local_only: bool = False) -> list[str]:
-        """Return all media roots the current request is permitted to access.
+    def get_allowed_roots(
+        cls,
+        app,
+        *,
+        user=None,
+        module_scope: str | None = None,
+        local_only: bool = False,
+        include_module_roots: bool = False,
+    ) -> list[str]:
+        """Return all VFS roots the current (or supplied) user is allowed to access.
 
-        In single-user mode this collects ``osfs:///mnt/media/`` plus any
-        configured servers in ``app.user_cfg.servers`` (and any local module
-        ``media_directory`` configured under ``app.cfg``). When multi-user
-        accounts are added, this single hook becomes the place to scope roots
-        to ``current_user``.
+        - Admin: all configured global storage roots.
+        - Regular user: ONLY folders explicitly granted in ``user_folder_permissions``.
+        - Unauthenticated (``user is None``): ``[]`` (strict deny-by-default).
         """
-        roots: list[str] = ['osfs:///mnt/media/']
-
-        user_cfg = getattr(app, 'user_cfg', None)
-        if user_cfg is not None and hasattr(user_cfg, 'servers'):
-            for srv in (user_cfg.servers or ()):
-                srv_url = srv.get('url') if hasattr(srv, 'get') else getattr(srv, 'url', None)
-                if srv_url:
-                    roots.append(str(srv_url).rstrip('/') + '/')
-
-        # Deduplicate while preserving order
-        seen = set()
-        unique: list[str] = []
-        for r in roots:
-            if local_only and not r.startswith('osfs://'):
-                continue
-            if r not in seen:
-                seen.add(r)
-                unique.append(r)
-        return unique
+        effective_user = user if user is not None else get_current_user()
+        return get_user_allowed_roots(
+            app,
+            effective_user,
+            module_scope=module_scope,
+            local_only=local_only,
+            include_module_roots=include_module_roots,
+        )
 
     @classmethod
     def get_module_storage_root(cls, app) -> str:
-        """Canonical VFS root for module sidecar storage (``project_config/modules/``)."""
-        cfg = getattr(app, 'cfg', None)
-        base = None
-        if cfg is not None and hasattr(cfg, 'main'):
-            base = cfg.main.get('project_config_directory') if hasattr(cfg.main, 'get') else getattr(cfg.main, 'project_config_directory', None)
-        if not base:
-            base = '/mnt/project_config'
-        modules_dir = os.path.join(str(base), 'modules').rstrip('/') + '/'
-        return f'osfs://{modules_dir}'
+        """Canonical VFS root for shared module storage (``project_config/modules/``)."""
+        return normalize_root_url(os.path.join(get_project_config_dir(app), 'modules'))
 
     @classmethod
     def authorize_path(
@@ -265,39 +296,71 @@ class SecurityManager:
         app,
         raw_url: str,
         *,
+        user=None,
+        module_scope: str | None = None,
         require_local: bool = False,
         allow_module_sidecars: bool = False,
         allowed_suffixes: tuple[str, ...] | None = None,
         extra_roots: list[str] | None = None,
     ) -> AuthorizedPath:
-        """Authorize *raw_url* against the application's allowed media roots.
+        """Authorize *raw_url* against the current (or supplied) user's allowed roots.
 
-        When *allow_module_sidecars* is True, paths under
-        ``<project_config>/modules/`` are also permitted, strictly restricted to
-        sidecar extensions (``.link``, ``.preview.jpg``, ``.preview.png``,
-        ``.meta``) so files like ``cookies.txt`` or ``project.db`` are never exposed.
+        When *allow_module_sidecars* is True, sidecar files (``.link``,
+        ``.preview.jpg``, ``.preview.png``, ``.meta``) under
+        ``project_config/modules/`` are permitted for Admins, and for non-admin
+        users ONLY within the shared module subfolders explicitly granted to them.
         """
-        roots = cls.get_allowed_roots(app, local_only=require_local)
+        effective_user = user if user is not None else get_current_user()
+        roots = cls.get_allowed_roots(
+            app,
+            user=effective_user,
+            module_scope=module_scope,
+            local_only=require_local,
+            include_module_roots=False,
+        )
         if extra_roots:
             roots = roots + list(extra_roots)
 
-        try:
-            return authorize_vfs_path(
-                raw_url,
-                roots,
-                allow_hidden=False,
-                allowed_suffixes=allowed_suffixes,
-                require_local=require_local,
-            )
-        except PathTraversalError:
-            if not allow_module_sidecars:
-                raise
+        if roots:
+            try:
+                return authorize_vfs_path(
+                    raw_url,
+                    roots,
+                    allow_hidden=False,
+                    allowed_suffixes=allowed_suffixes,
+                    require_local=require_local,
+                )
+            except PathTraversalError:
+                if not allow_module_sidecars:
+                    raise
+        elif not allow_module_sidecars:
+            raise PathTraversalError("No authorized media roots for current user")
 
         # Second chance: sidecar files under project_config/modules/
         sidecar_suffixes = allowed_suffixes or cls.ALLOWED_MODULE_SIDECAR_SUFFIXES
+        shared_mod_root = cls.get_module_storage_root(app)
+        if effective_user is None or not getattr(effective_user, 'is_authenticated', False):
+            raise PathTraversalError("Authentication required")
+
+        if getattr(effective_user, 'is_admin', False):
+            mod_roots = [shared_mod_root]
+        else:
+            # Non-admin users may only access shared module sidecars inside
+            # module subfolders explicitly granted to them by Admin.
+            all_user_roots = cls.get_allowed_roots(
+                app,
+                user=effective_user,
+                module_scope=module_scope,
+                local_only=True,
+                include_module_roots=True,
+            )
+            mod_roots = [r for r in all_user_roots if r.startswith(shared_mod_root)]
+            if not mod_roots:
+                raise PathTraversalError("Access denied: no authorized folders for this path")
+
         return authorize_vfs_path(
             raw_url,
-            [cls.get_module_storage_root(app)],
+            mod_roots,
             allow_hidden=False,
             allowed_suffixes=sidecar_suffixes,
             require_local=True,
@@ -312,109 +375,109 @@ class SecurityManager:
             app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
         if os.environ.get('ANAGNORISIS_HTTPS', '').strip().lower() in ('1', 'true', 'yes'):
             app.config['SESSION_COOKIE_SECURE'] = True
+        app.config.setdefault('WTF_CSRF_TIME_LIMIT', 3600 * 12)
 
-        # Read credentials from environment
-        auth_username = os.environ.get('ANAGNORISIS_USERNAME')
-        auth_password = os.environ.get('ANAGNORISIS_PASSWORD')
-
-        # Authentication is active only if BOTH username and password are set and non-empty.
-        auth_active = bool(auth_username and auth_password)
-
-        if auth_active:
-            print("HTTP Basic + Socket.IO Authentication is ACTIVE.")
-        else:
-            print(
-                "HTTP Basic + Socket.IO Authentication is INACTIVE "
-                "(ANAGNORISIS_USERNAME or ANAGNORISIS_PASSWORD not set or empty)."
+        # Optional ProxyFix for TLS-terminating reverse proxies (e.g. Caddy /
+        # Nginx with TLS 1.3 + ML-KEM post-quantum key exchange).
+        proxy_hops = int(os.environ.get('ANAGNORISIS_PROXY_HOPS', '0') or '0')
+        if proxy_hops > 0:
+            app.wsgi_app = ProxyFix(
+                app.wsgi_app,
+                x_for=proxy_hops,
+                x_proto=proxy_hops,
+                x_host=proxy_hops,
             )
 
-        # Derive a per-process HMAC token tied to both SECRET_KEY and the active
-        # credentials so signed session cookies never contain the password and are
-        # automatically invalidated whenever credentials or SECRET_KEY change.
-        secret_key = str(app.config.get('SECRET_KEY') or '')
-        if auth_active:
-            expected_session_token = hmac.new(
-                secret_key.encode('utf-8'),
-                f"{auth_username}\0{auth_password}".encode('utf-8'),
-                hashlib.sha256,
-            ).hexdigest()
-        else:
-            expected_session_token = ''
+        # Env-var HTTP Basic auth has been retired in favor of multi-user accounts.
+        if os.environ.get('ANAGNORISIS_USERNAME') or os.environ.get('ANAGNORISIS_PASSWORD'):
+            print(
+                "[Security] Notice: ANAGNORISIS_USERNAME / ANAGNORISIS_PASSWORD env-var auth "
+                "has been removed. Authentication is now managed via user accounts (/setup and /login)."
+            )
 
-        def verify_credentials(username: str | None, password: str | None) -> bool:
-            if not auth_active or username is None or password is None:
-                return False
-            user_ok = hmac.compare_digest(username, auth_username)
-            pass_ok = hmac.compare_digest(password, auth_password)
-            return user_ok and pass_ok
+        # ---- ESTABLISHED AUTH / CSRF / RATE-LIMIT EXTENSIONS ----
+        login_manager = LoginManager()
+        login_manager.init_app(app)
+        login_manager.login_view = 'auth_login'
+        login_manager.session_protection = 'basic'
 
-        def is_request_authenticated(*, allow_session_cookie: bool = False) -> bool:
-            """Check whether the current Flask request carries valid credentials.
+        def resolve_request_user():
+            """Resolve the active User from the server-side DB session token in the cookie."""
+            raw_token = session.get(SESSION_TOKEN_KEY)
+            user = resolve_session(raw_token)
+            if user is not None:
+                set_request_user(user)
+            return user
 
-            If an Authorization header is present, it is ALWAYS authoritative
-            (invalid explicit credentials never fall back to a session cookie).
-            When no Authorization header is sent (e.g. a browser WebSocket upgrade
-            that omits Basic Auth headers), *allow_session_cookie=True* accepts
-            the signed HttpOnly session cookie stamped during HTTP login.
-            """
-            if not auth_active:
-                return True
+        @login_manager.user_loader
+        def _load_user(user_id):
+            # Always bind Flask-Login's user loading to an active server-side session
+            # so disabling a user or revoking sessions takes effect immediately.
+            user = resolve_request_user()
+            if user is not None and str(user.id) == str(user_id):
+                return user
+            return None
 
-            has_auth_header = 'Authorization' in request.headers
-            auth = request.authorization
-            if has_auth_header or auth is not None:
-                if auth is None or (auth.type or '').lower() != 'basic':
-                    return False
-                return verify_credentials(auth.username, auth.password)
+        @login_manager.request_loader
+        def _load_user_from_request(_req):
+            return resolve_request_user()
 
-            if allow_session_cookie:
-                sess_user = session.get('_anag_auth_user')
-                sess_token = session.get('_anag_auth_token')
-                if isinstance(sess_user, str) and isinstance(sess_token, str):
-                    return (
-                        hmac.compare_digest(sess_user, auth_username)
-                        and hmac.compare_digest(sess_token, expected_session_token)
-                    )
+        csrf = CSRFProtect()
+        csrf.init_app(app)
 
-            return False
+        limiter = Limiter(
+            key_func=get_remote_address,
+            storage_uri='memory://',
+            default_limits=[],
+            enabled=not bool(app.config.get('TESTING', False)),
+        )
+        limiter.init_app(app)
 
-        def stamp_authenticated_session() -> None:
-            """Stamp a signed session cookie after HTTP Basic Auth succeeds so
-            follow-up Socket.IO WebSocket upgrades remain authenticated across
-            all browsers."""
-            if not auth_active:
-                return
-            if (
-                session.get('_anag_auth_user') != auth_username
-                or session.get('_anag_auth_token') != expected_session_token
-            ):
-                session['_anag_auth_user'] = auth_username
-                session['_anag_auth_token'] = expected_session_token
+        def is_request_authenticated(*, allow_session_cookie: bool = True) -> bool:
+            return resolve_request_user() is not None
 
         def unauthorized_response() -> Response:
             return Response(
-                "Unauthorized access. Please provide valid credentials.",
+                "Unauthorized access. Please sign in.",
                 status=401,
-                headers={'WWW-Authenticate': 'Basic realm="Anagnorisis"'},
             )
 
         def auth_decorator(f):
-            if not auth_active:
-                return f
-
             @wraps(f)
             def decorated(*args, **kwargs):
-                if not is_request_authenticated(allow_session_cookie=False):
+                if resolve_request_user() is None:
+                    if _wants_html_redirect():
+                        if not has_any_users():
+                            return redirect(url_for('auth_setup'))
+                        return redirect(url_for('auth_login', next=request.full_path.rstrip('?')))
                     return unauthorized_response()
-                stamp_authenticated_session()
                 return f(*args, **kwargs)
-
             return decorated
 
-        # Expose helpers on app for routes and diagnostics
+        def admin_required(f):
+            @wraps(f)
+            def decorated(*args, **kwargs):
+                user = resolve_request_user()
+                if user is None:
+                    if _wants_html_redirect():
+                        if not has_any_users():
+                            return redirect(url_for('auth_setup'))
+                        return redirect(url_for('auth_login', next=request.full_path.rstrip('?')))
+                    return unauthorized_response()
+                if not getattr(user, 'is_admin', False):
+                    abort(403)
+                return f(*args, **kwargs)
+            return decorated
+
+        # Expose helpers on app for routes, modules, and diagnostics
+        app.login_manager = login_manager
+        app.csrf = csrf
+        app.limiter = limiter
         app.auth_decorator = auth_decorator
-        app.auth_active = auth_active
+        app.admin_required = admin_required
+        app.auth_active = True
         app.is_request_authenticated = is_request_authenticated
+        app.resolve_request_user = resolve_request_user
 
         # ---- HTTP SECURITY HEADERS ----
         @app.after_request
@@ -424,40 +487,75 @@ class SecurityManager:
             response.headers.setdefault('Referrer-Policy', 'same-origin')
             return response
 
-        # ---- HTTP BEFORE-REQUEST AUTH ----
-        @app.before_request
-        def before_request_auth():
-            if not auth_active:
-                return None
-            if not is_request_authenticated(allow_session_cookie=False):
-                return unauthorized_response()
-            stamp_authenticated_session()
-            return None
-
         # ---- HTTP BEFORE-REQUEST PATH TRAVERSAL GUARD ----
+        # Runs BEFORE auth so traversal probes are rejected with 403 immediately.
         @app.before_request
         def block_path_traversal():
             check_values = [request.path]
             check_values.extend(request.args.values())
-            check_values.extend(request.form.values())
+            # Do not inspect password fields for traversal patterns (users may
+            # legitimately choose passwords containing '..' or slashes).
+            for k, v in request.form.items():
+                if k in ('password', 'current_password', 'new_password', 'confirm_password'):
+                    continue
+                check_values.append(v)
 
             if request.is_json:
                 json_body = request.get_json(silent=True)
                 if json_body is not None:
-                    check_values.extend(iter_payload_strings(json_body))
+                    check_values.extend(iter_payload_strings(
+                        json_body,
+                        skip_keys={'password', 'current_password', 'new_password', 'confirm_password'},
+                    ))
 
             bad = find_dangerous_value(check_values)
             if bad is not None:
                 print(f"[Security] Path traversal attempt blocked: {bad}")
                 abort(403)
 
+        # ---- HTTP BEFORE-REQUEST MULTI-USER AUTH GATE ----
+        @app.before_request
+        def before_request_auth():
+            path = request.path
+
+            # Static assets (CSS/JS/logo/themes) are required to render /login and /setup.
+            if path.startswith('/static/'):
+                return None
+
+            # Before the first Admin account exists, lock everything to /setup.
+            if not has_any_users():
+                if path == '/setup':
+                    return None
+                if _wants_html_redirect():
+                    return redirect('/setup')
+                return unauthorized_response()
+
+            # Once at least one user exists, /setup is permanently locked.
+            if path == '/setup':
+                return redirect('/login')
+
+            # Unauthenticated visitors may only reach /login and single-use /invite/<token> links.
+            if path == '/login' or path.startswith('/invite/'):
+                return None
+
+            user = resolve_request_user()
+            if user is None:
+                session.pop(SESSION_TOKEN_KEY, None)
+                if _wants_html_redirect():
+                    next_url = request.full_path.rstrip('?')
+                    if is_safe_redirect_target(next_url):
+                        return redirect(url_for('auth_login', next=next_url))
+                    return redirect(url_for('auth_login'))
+                return unauthorized_response()
+
+            return None
+
         # ---- SOCKET.IO GUARDS (WSGI + CONNECT + EVERY EVENT) ----
         if socketio is not None:
             cls._install_socketio_guards(
                 app=app,
                 socketio=socketio,
-                auth_active=auth_active,
-                is_authenticated_fn=is_request_authenticated,
+                resolve_user_fn=resolve_request_user,
                 unauthorized_response_fn=unauthorized_response,
             )
 
@@ -467,14 +565,13 @@ class SecurityManager:
         *,
         app,
         socketio,
-        auth_active: bool,
-        is_authenticated_fn,
+        resolve_user_fn,
         unauthorized_response_fn,
     ):
         """Protect Socket.IO at all three layers:
         1. Outer WSGI middleware on /socket.io (before Engine.IO sees the request)
-        2. Every 'connect' handler (rejects unauthenticated clients before logs/state emit)
-        3. Every Socket.IO event handler (enforces auth + path-traversal validation)
+        2. Every 'connect' handler (rejects unauthenticated clients + joins user/admin rooms)
+        3. Every Socket.IO event handler (re-validates session + path-traversal validation)
         """
         # 1. Wrap app.wsgi_app outside _SocketIOMiddleware
         sockio_mw = getattr(socketio, 'sockio_mw', None)
@@ -483,8 +580,7 @@ class SecurityManager:
             app.wsgi_app,
             app,
             socketio_path,
-            auth_active=auth_active,
-            is_authenticated_fn=is_authenticated_fn,
+            resolve_user_fn=resolve_user_fn,
             unauthorized_response_fn=unauthorized_response_fn,
         )
 
@@ -501,9 +597,18 @@ class SecurityManager:
 
                     @wraps(handler)
                     def guarded_connect(auth=None):
-                        if auth_active and not is_authenticated_fn(allow_session_cookie=True):
+                        user = resolve_user_fn()
+                        if user is None:
                             print("[Security] Rejected unauthenticated Socket.IO connect")
                             raise ConnectionRefusedError("Unauthorized")
+                        # Join per-user room (for personal training progress) and
+                        # admins room (for global Task Manager & log streaming).
+                        try:
+                            join_room(f"user:{user.id}")
+                            if getattr(user, 'is_admin', False):
+                                join_room("admins")
+                        except Exception:
+                            pass
                         if param_count == 0:
                             return handler()
                         return handler(auth)
@@ -515,7 +620,8 @@ class SecurityManager:
 
                 @wraps(handler)
                 def guarded_event(*args, **kwargs):
-                    if auth_active and not is_authenticated_fn(allow_session_cookie=True):
+                    user = resolve_user_fn()
+                    if user is None:
                         print(f"[Security] Blocked unauthenticated Socket.IO event: {message}")
                         return {'error': 'Unauthorized'}
 
@@ -544,7 +650,8 @@ class SecurityManager:
         socketio.on = guarded_on
 
         # 3. Register a default guarded 'connect' handler immediately so even if
-        #    no module registers one, unauthenticated connections are still refused.
+        #    no module registers one, unauthenticated connections are still refused
+        #    and authenticated sockets join their user/admin rooms.
         @socketio.on('connect')
         def _default_connect():
             pass

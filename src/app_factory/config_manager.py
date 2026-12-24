@@ -57,15 +57,22 @@ class ConfigManager:
             "personal_models": os.path.join(project_config_folder_path, 'models'),
             "cache": os.path.join(project_config_folder_path, 'cache'),
             "memory": os.path.join(project_config_folder_path, 'memory'),
+            "users": os.path.join(project_config_folder_path, 'users'),
+            "shared_modules": os.path.join(project_config_folder_path, 'modules'),
         }
 
-        # Create necessary directories
+        # Create necessary shared directories. Per-user directories
+        # (project_config/users/<username>/{memory,models,modules}) are created
+        # on demand when each user account is created; we intentionally do NOT
+        # create empty legacy memory/ or models/ folders at the top level on a
+        # fresh install (if legacy folders already exist, first-user /setup
+        # adopts them automatically into the initial admin's folder).
         for path in [
             project_config_folder_path,
             os.path.dirname(paths["database"]),
-            paths["personal_models"],
             paths["cache"],
-            paths["memory"]
+            paths["users"],
+            paths["shared_modules"],
         ]:
             os.makedirs(path, exist_ok=True)
 
@@ -76,6 +83,8 @@ class ConfigManager:
         cfg.main.personal_models_path = paths["personal_models"]
         cfg.main.cache_path = paths["cache"]
         cfg.main.memory_path = paths["memory"]
+        cfg.main.users_path = paths["users"]
+        cfg.main.shared_modules_path = paths["shared_modules"]
         cfg.main.media_types_path = media_types_folder
 
         # Derive each module's media_formats from the media types it declares, so

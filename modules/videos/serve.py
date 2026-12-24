@@ -18,6 +18,9 @@ from flask import send_from_directory
 
 from anagnorisis_core.storage.file_paths import PathTraversalError
 from src.app_factory.security_manager import SecurityManager
+from src.user_context import get_current_user, get_current_user_id, get_user_paths
+
+SUPPORTS_MULTI_USER = True
 
 from anagnorisis_core.search.content_search import get_content_search
 from src.socket_events import CommonSocketEvents
@@ -124,11 +127,6 @@ class VideoModuleServer:
         self.cse.show_loading_status('Initializing universal evaluator for videos module...')
         self.videos_evaluator = UniversalEvaluator()
 
-        self.cse.show_loading_status('Loading universal evaluator model...')
-        self.videos_evaluator.load(
-            os.path.join(self.cfg.main.personal_models_path, 'universal_evaluator.pt')
-        )
-
         self.cse.show_loading_status('Setting up file manager...')
         self.file_manager = FileManager(
             app=self.app,
@@ -155,6 +153,7 @@ class VideoModuleServer:
             common_socket_events=self.cse,
             media_directory=self.media_directory,
             db_schema=main_db_models.FilesLibrary,
+            user_id_provider=get_current_user_id,
         )
 
         # Bind all Socket.IO events to their respective class methods
@@ -231,8 +230,6 @@ class VideoModuleServer:
             interval_minutes=rating_update_interval,
             fn=_check_and_submit_rating,
             name='Videos: rate unrated files',
-            check_fn=lambda: self.videos_evaluator.hash is not None
-            and len(self.file_manager.get_unrated_files(self.videos_evaluator.hash)) > 0,
         )
 
         # Descriptions and metadata embeddings are filled by the app-wide
@@ -377,13 +374,13 @@ class VideoModuleServer:
     # MODEL RATING PIPELINE
     # ------------------------------------------------------------------
 
-    def update_model_ratings(self, files_list, ctx=None):
-        """Re-compute AI model ratings and persist into FilesLibrary.
+    def update_model_ratings(self, files_list, ctx=None, *, user_id=None, model_path=None):
+        """Re-compute AI model ratings and persist into FilesLibrary (per user).
 
         Videos now have real content embeddings, so the description carries a
         tags + fingerprint proxy section like every other media type.
         """
-        print('[VideoModuleServer] update_model_ratings')
+        print(f'[VideoModuleServer] update_model_ratings (user_id={user_id})')
 
         _progress = [0.0]
 
@@ -397,7 +394,15 @@ class VideoModuleServer:
             if ctx is not None:
                 ctx.check()
 
-        if self.videos_evaluator.hash is None:
+        if user_id is None:
+            user_id = get_current_user_id()
+        if user_id is None:
+            return
+        if model_path:
+            model_hash = self.videos_evaluator.load_if_exists(model_path)
+        else:
+            model_hash = self.videos_evaluator.hash
+        if model_hash is None:
             print('[VideoModuleServer] Universal evaluator not trained yet. Skipping.')
             return
 
@@ -444,18 +449,21 @@ class VideoModuleServer:
             _check_if_paused()
             model_rating = float(model_ratings[ind])
 
-            db_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            db_item = main_db_models.FilesLibrary.query.filter_by(
+                user_id=user_id, file_path=full_path
+            ).first()
             if db_item:
                 db_item.model_rating = model_rating
-                db_item.model_hash = self.videos_evaluator.hash
+                db_item.model_hash = model_hash
                 update_items.append(db_item)
             else:
                 file_data = {
+                    "user_id": user_id,
                     "hash": files_list_hash_map[full_path],
                     "hash_algorithm": self.videos_search_engine.get_hash_algorithm(),
                     "file_path": full_path,
                     "model_rating": model_rating,
-                    "model_hash": self.videos_evaluator.hash,
+                    "model_hash": model_hash,
                 }
                 new_items.append(main_db_models.FilesLibrary(**file_data))
 
@@ -472,17 +480,19 @@ class VideoModuleServer:
     # PLAY-TRACKING HELPERS (VideosLibrary, joined by file_path)
     # ------------------------------------------------------------------
 
-    def _get_or_create_play_record(self, file_path, file_hash):
-        """Return the VideosLibrary play-tracking row for file_path, reclaiming
-        a legacy hash-keyed row if one exists, or creating a minimal one."""
-        record = db_models.VideosLibrary.query.filter_by(file_path=file_path).first()
+    def _get_or_create_play_record(self, file_path, file_hash, *, user_id=None):
+        """Return the VideosLibrary play-tracking row for (user_id, file_path),
+        reclaiming a legacy hash-keyed row if one exists, or creating a minimal one."""
+        uid = user_id if user_id is not None else get_current_user_id()
+        record = db_models.VideosLibrary.query.filter_by(user_id=uid, file_path=file_path).first()
         if record is None and file_hash is not None:
-            record = db_models.VideosLibrary.query.filter_by(hash=file_hash).first()
+            record = db_models.VideosLibrary.query.filter_by(user_id=uid, hash=file_hash).first()
             if record is not None:
                 record.file_path = file_path
 
         if record is None:
             record = db_models.VideosLibrary(
+                user_id=uid,
                 hash=file_hash,
                 hash_algorithm=self.videos_search_engine.get_hash_algorithm(),
                 file_path=file_path,
@@ -503,25 +513,42 @@ class VideoModuleServer:
 
     def handle_get_files(self, data):
         """Scans the requested path and returns module-related files."""
+        current_user = get_current_user()
+        current_uid = getattr(current_user, 'id', None)
+        user_model_hash = (
+            self.videos_evaluator.get_model_hash_for_path(
+                get_user_paths(current_user, app=self.app).evaluator_model_path
+            )
+            if current_user is not None and not getattr(current_user, 'is_ephemeral', False)
+            else None
+        )
+
         def filter_by_recommendation(all_files, text_query):
             all_paths = list(all_files)
 
             self.cse.show_search_status("Filtering by recommendation: loading play data from DB")
-            video_data = db_models.VideosLibrary.query.with_entities(
-                db_models.VideosLibrary.file_path,
-                db_models.VideosLibrary.hash,
-                db_models.VideosLibrary.user_rating,
-                db_models.VideosLibrary.model_rating,
-                db_models.VideosLibrary.full_play_count,
-                db_models.VideosLibrary.skip_count,
-                db_models.VideosLibrary.last_played,
-            ).filter(db_models.VideosLibrary.file_path.in_(all_paths)).all()
+            video_data = (
+                db_models.VideosLibrary.query.with_entities(
+                    db_models.VideosLibrary.file_path,
+                    db_models.VideosLibrary.hash,
+                    db_models.VideosLibrary.user_rating,
+                    db_models.VideosLibrary.model_rating,
+                    db_models.VideosLibrary.full_play_count,
+                    db_models.VideosLibrary.skip_count,
+                    db_models.VideosLibrary.last_played,
+                ).filter(
+                    db_models.VideosLibrary.user_id == current_uid,
+                    db_models.VideosLibrary.file_path.in_(all_paths),
+                ).all()
+                if current_uid is not None
+                else []
+            )
 
             # Reclaim legacy hash-keyed rows
             covered_paths = {row.file_path for row in video_data}
             missing_paths = [p for p in all_paths if p not in covered_paths]
             legacy_rows = []
-            if missing_paths:
+            if missing_paths and current_uid is not None:
                 hash_to_path = {}
                 for p in missing_paths:
                     try:
@@ -543,17 +570,27 @@ class VideoModuleServer:
                         db_models.VideosLibrary.full_play_count,
                         db_models.VideosLibrary.skip_count,
                         db_models.VideosLibrary.last_played,
-                    ).filter(db_models.VideosLibrary.hash.in_(list(hash_to_path.keys()))).all()
+                    ).filter(
+                        db_models.VideosLibrary.user_id == current_uid,
+                        db_models.VideosLibrary.hash.in_(list(hash_to_path.keys())),
+                    ).all()
                     legacy_rows = [
                         (hash_to_path[r.hash], r) for r in legacy_rows if r.hash in hash_to_path
                     ]
 
             # Ratings live in FilesLibrary; merge them onto the play-tracking rows.
-            rating_data = main_db_models.FilesLibrary.query.with_entities(
-                main_db_models.FilesLibrary.file_path,
-                main_db_models.FilesLibrary.user_rating,
-                main_db_models.FilesLibrary.model_rating,
-            ).filter(main_db_models.FilesLibrary.file_path.in_(all_paths)).all()
+            rating_data = (
+                main_db_models.FilesLibrary.query.with_entities(
+                    main_db_models.FilesLibrary.file_path,
+                    main_db_models.FilesLibrary.user_rating,
+                    main_db_models.FilesLibrary.model_rating,
+                ).filter(
+                    main_db_models.FilesLibrary.user_id == current_uid,
+                    main_db_models.FilesLibrary.file_path.in_(all_paths),
+                ).all()
+                if current_uid is not None
+                else []
+            )
 
             path_to_data = {
                 row.file_path: {
@@ -603,19 +640,31 @@ class VideoModuleServer:
         }
 
         def get_file_info(full_path):
-            # Ratings come from FilesLibrary
-            files_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            # Ratings come from FilesLibrary (scoped to current user)
+            files_item = (
+                main_db_models.FilesLibrary.query.filter_by(
+                    user_id=current_uid, file_path=full_path
+                ).first()
+                if current_uid is not None
+                else None
+            )
             user_rating = files_item.user_rating if files_item else None
             model_rating = files_item.model_rating if files_item else None
             rating_is_stale = (
                 model_rating is not None
-                and self.videos_evaluator.hash is not None
+                and user_model_hash is not None
                 and files_item is not None
-                and files_item.model_hash != self.videos_evaluator.hash
+                and files_item.model_hash != user_model_hash
             )
 
-            # Play-tracking comes from VideosLibrary
-            play_item = db_models.VideosLibrary.query.filter_by(file_path=full_path).first()
+            # Play-tracking comes from VideosLibrary (scoped to current user)
+            play_item = (
+                db_models.VideosLibrary.query.filter_by(
+                    user_id=current_uid, file_path=full_path
+                ).first()
+                if current_uid is not None
+                else None
+            )
             last_played = "Never"
             if play_item:
                 if play_item.last_played:
@@ -668,6 +717,10 @@ class VideoModuleServer:
         file_manager.open_file_in_folder(authz.local_path)
 
     def handle_send_file_to_trash(self, file_path):
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_write_files', False):
+            print("[Security][VideoModuleServer] Blocked non-admin trash request")
+            return {'error': 'Forbidden'}
         try:
             authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
         except PathTraversalError as exc:
@@ -701,9 +754,12 @@ class VideoModuleServer:
             print(f"[Security][VideoModuleServer] Blocked unauthorized video_start_playing: {exc}")
             return {'error': 'Forbidden'}
 
+        user = get_current_user()
+        if user is None or getattr(user, 'is_ephemeral', False):
+            return
         canonical_path = authz.normalized_url
         file_hash = self.videos_search_engine.get_file_hash(canonical_path)
-        record = self._get_or_create_play_record(canonical_path, file_hash)
+        record = self._get_or_create_play_record(canonical_path, file_hash, user_id=user.id)
         record.last_played = datetime.datetime.now()
         db_models.db.session.commit()
 
@@ -745,6 +801,7 @@ class VideoModuleServer:
             'temp_file': temp_file,
             'process': None,
             'start_time': time.time(),
+            'user_id': get_current_user_id(),
         }
 
         return {
@@ -752,9 +809,22 @@ class VideoModuleServer:
             'stream_url': f'/stream/{stream_id}/master.m3u8',
         }
 
+    def _stream_owned_by_current_user(self, stream_id) -> bool:
+        entry = self.active_transcodings.get(stream_id)
+        if not entry:
+            return False
+        user = get_current_user()
+        if user is None:
+            return False
+        if getattr(user, 'is_admin', False):
+            return True
+        return entry.get('user_id') == getattr(user, 'id', None)
+
     def handle_stop_streaming(self, stream_id):
         """Stop streaming and clean up resources."""
         if stream_id in self.active_transcodings:
+            if not self._stream_owned_by_current_user(stream_id):
+                return {"status": "error", "message": "Forbidden"}
             print(f"Stopping stream {stream_id}")
             self._cleanup_transcoding(stream_id)
             return {"status": "success", "message": "Stream stopped and resources cleaned up"}
@@ -766,6 +836,8 @@ class VideoModuleServer:
         """Flask route: Stream a video with the given stream_id (HLS via FFmpeg)."""
         if stream_id not in self.active_transcodings:
             return "Stream not found", 404
+        if not self._stream_owned_by_current_user(stream_id):
+            return "Forbidden", 403
 
         # If stream is already set up, just serve the playlist
         if 'temp_dir' in self.active_transcodings[stream_id]:
@@ -850,6 +922,8 @@ class VideoModuleServer:
         """Flask route: Serve HLS segment files."""
         if stream_id not in self.active_transcodings or 'temp_dir' not in self.active_transcodings[stream_id]:
             return "Stream not found", 404
+        if not self._stream_owned_by_current_user(stream_id):
+            return "Forbidden", 403
         temp_dir = self.active_transcodings[stream_id]['temp_dir']
         return send_from_directory(temp_dir, filename)
 

@@ -1,5 +1,28 @@
 # Change History
 
+### Version 0.4.15 (25.12.2026)
+
+Anagnorisis now supports multiple users sharing a single server instance—so your media library is described and indexed only once while each person gets their own private ratings, watch/listening history, memory folder, and recommendation model.
+
+*  **Multi-User Login & First-Run Setup:**
+    *   Replaced the old environment-variable Basic Auth (`ANAGNORISIS_USERNAME` / `ANAGNORISIS_PASSWORD`) with full account-based login using standard security libraries (`Flask-Login`, Argon2id password hashing, server-side revocable sessions, CSRF protection, and login rate limiting).
+    *   Anonymous access and public self-registration are disabled. Unauthenticated visitors can only see the sign-in screen.
+    *   On first launch (when no accounts exist yet), opening Anagnorisis redirects to a one-time `/setup` page to create the first administrator account. All existing ratings, play/watch history, memories, and trained models from a single-user installation are automatically upgraded and assigned to this first admin account.
+    *   Signed-in users can change their display name or password from `/account`, and behind a reverse proxy with modern TLS 1.3 (including post-quantum key exchange such as X25519MLKEM768) you can set `ANAGNORISIS_HTTPS=true` and `ANAGNORISIS_PROXY_HOPS=1` for secure cookies.
+*  **Admin Panel, 24-Hour Invite Links & Folder Permissions:**
+    *   Added an Admin panel (`/admin`) where administrators generate single-use, 24-hour invite links (`/invite/<key>`) instead of setting initial passwords—so each invited person registers their own username and password directly. Pending invite links can be viewed and revoked at any time.
+    *   Administrators can also reset passwords, disable or force-logout accounts, and choose which modules and exact folders each user is allowed to see (picked directly from a folder tree, including subfolders of both media roots and shared extensions).
+    *   New non-admin users start with **zero folders** granted and are **read-only everywhere** on disk—they cannot edit `.meta` files, save text edits, move or delete files, import YouTube videos/channels, or crawl websites.
+    *   Server administration tools—the Task Manager bar, live Logs viewer, and database CSV export/import—are hidden and blocked on the server for non-admin accounts.
+*  **Portable Personal Data & Shared Extensions:**
+    *   Each user's personal data now lives in a human-readable folder under `project_config/users/<username>/` (`memory/`, `models/`, and `modules/`), making it easy to back up or move one person's memories and recommendation model to another machine.
+    *   Shared embeddings/descriptions stay in `project_config/cache/`, and non-user-specific extension data stays in `project_config/modules/`.
+    *   Every built-in module (`images`, `music`, `text`, `videos`, `train`) as well as the `YouTube` and `WebSearch` extensions now isolate ratings, history, training, video streams, and recommendation scoring per user.
+*  **Production Server & 100% Offline Frontend:**
+    *   Replaced Flask's built-in Werkzeug development server with **Gunicorn** (`gthread` threaded worker with native WebSockets via `simple-websocket`), keeping PyTorch/CUDA and background tasks safe in a single worker process while handling concurrent LAN browsers properly.
+    *   Removed every remaining third-party CDN script and placeholder URL—MathJax (self-contained SVG bundle), Marked, DOMPurify, hls.js, and Chart.js annotation plugin are now served locally from `static/js/` so the entire web UI works completely offline.
+
+
 ### Version 0.4.14 (21.12.2026)
 
 This release focuses on hardening Anagnorisis so it can be shared safely on a local network (and lays the groundwork for future multi-user support), along with making the test suite much easier to run.

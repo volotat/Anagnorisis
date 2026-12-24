@@ -9,7 +9,7 @@ from anagnorisis_core.search.metadata_search import get_metadata_search
 import modules.text.db_models as db_models
 from anagnorisis_core.models.universal_evaluator import UniversalEvaluator
 
-from src.module_helpers import make_scheduled_embedding_check
+from src.module_helpers import make_scheduled_embedding_check, make_scheduled_rating_check
 from src.scheduler import Scheduler
 from omegaconf import OmegaConf
 import src.db_models as main_db_models
@@ -19,7 +19,10 @@ import anagnorisis_core.storage.virtual_file_system as vfs
 from flask import request
 from anagnorisis_core.storage.file_paths import PathTraversalError
 from src.app_factory.security_manager import SecurityManager
+from src.user_context import get_current_user, get_current_user_id, get_user_paths
 from src.utils import SortingProgressCallback, EmbeddingGatheringCallback
+
+SUPPORTS_MULTI_USER = True
 
 # -------------------------------------------------------------------------
 # MODULE-SPECIFIC HELPER FUNCTIONS
@@ -75,9 +78,6 @@ class TextModuleServer:
         self.cse.show_loading_status('Initializing universal evaluator for text module...')
         self.text_evaluator = UniversalEvaluator()
 
-        self.cse.show_loading_status('Loading universal evaluator model...')
-        self.text_evaluator.load(os.path.join(self.cfg.main.personal_models_path, 'universal_evaluator.pt'))
-
         self.cse.show_loading_status('Setting up file manager...')
         self.file_manager = FileManager(
             app=self.app,
@@ -104,6 +104,7 @@ class TextModuleServer:
             common_socket_events=self.cse,
             media_directory=self.media_directory,
             db_schema=main_db_models.FilesLibrary,
+            user_id_provider=get_current_user_id,
         )
 
 
@@ -144,14 +145,16 @@ class TextModuleServer:
         )
 
         rating_update_interval = OmegaConf.select(cfg, 'text.rating_update_interval_minutes', default=None)
-
-        def _check_if_model_rating_needed():
-            unrated_files = self.file_manager.get_unrated_files(self.text_evaluator.hash)
-            return self.text_evaluator.hash is not None and len(unrated_files) > 0
-
-        Scheduler(app, interval_minutes=rating_update_interval, fn=self.update_model_ratings_schedule,
-                name='Text: rate unrated files',
-                check_fn=_check_if_model_rating_needed, start_immediately=True)
+        _check_and_submit_rating = make_scheduled_rating_check(
+            app, 'Text', self.file_manager, self.text_evaluator, cfg, 'text',
+            self.update_model_ratings,
+        )
+        Scheduler(
+            app,
+            interval_minutes=rating_update_interval,
+            fn=_check_and_submit_rating,
+            name='Text: rate unrated files',
+        )
 
         # TODO: Schedule to extract embeddings from files for semantic search to work
     
@@ -246,8 +249,8 @@ class TextModuleServer:
 
         return self.app.task_manager.submit(f'[TextModuleServer] rate unrated files: ({count_str})', task)
 
-    def update_model_ratings(self, files_list, ctx=None):
-        print('[TextModuleServer] update_model_ratings')
+    def update_model_ratings(self, files_list, ctx=None, *, user_id=None, model_path=None):
+        print(f'[TextModuleServer] update_model_ratings (user_id={user_id})')
 
         _progress = [0.0]
 
@@ -260,6 +263,18 @@ class TextModuleServer:
         def _check_if_paused():
             if ctx is not None:
                 ctx.check()
+
+        if user_id is None:
+            user_id = get_current_user_id()
+        if user_id is None:
+            return
+        if model_path:
+            model_hash = self.text_evaluator.load_if_exists(model_path)
+        else:
+            model_hash = self.text_evaluator.hash
+        if model_hash is None:
+            print('[TextModuleServer] Universal evaluator not trained yet. Skipping model rating update.')
+            return
 
         _embedding_callback = EmbeddingGatheringCallback(_status)
 
@@ -299,18 +314,21 @@ class TextModuleServer:
             _check_if_paused()
             model_rating = model_ratings[ind].item()
 
-            db_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            db_item = main_db_models.FilesLibrary.query.filter_by(
+                user_id=user_id, file_path=full_path
+            ).first()
             if db_item:
                 db_item.model_rating = model_rating
-                db_item.model_hash = self.text_evaluator.hash
+                db_item.model_hash = model_hash
                 update_items.append(db_item)
             else:
                 file_data = {
+                    "user_id": user_id,
                     # "hash": hash,
                     # "hash_algorithm": self.text_search_engine.get_hash_algorithm(),
                     "file_path": full_path,
                     "model_rating": model_rating,
-                    "model_hash": self.text_evaluator.hash
+                    "model_hash": model_hash
                 }
                 new_items.append(main_db_models.FilesLibrary(**file_data))
 
@@ -349,9 +367,25 @@ class TextModuleServer:
             # "recommendation": filter_by_recommendation
         }
 
+        current_user = get_current_user()
+        current_uid = getattr(current_user, 'id', None)
+        user_model_hash = (
+            self.text_evaluator.get_model_hash_for_path(
+                get_user_paths(current_user, app=self.app).evaluator_model_path
+            )
+            if current_user is not None and not getattr(current_user, 'is_ephemeral', False)
+            else None
+        )
+
         # Define a method to gather domain specific file information
         def get_file_info(full_path):
-            db_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            db_item = (
+                main_db_models.FilesLibrary.query.filter_by(
+                    user_id=current_uid, file_path=full_path
+                ).first()
+                if current_uid is not None
+                else None
+            )
                     
             user_rating = None
             model_rating = None
@@ -363,8 +397,8 @@ class TextModuleServer:
                 model_rating = db_item.model_rating
                 rating_is_stale = (
                     db_item.model_rating is not None
-                    and self.text_evaluator.hash is not None
-                    and db_item.model_hash != self.text_evaluator.hash
+                    and user_model_hash is not None
+                    and db_item.model_hash != user_model_hash
                 )
                 file_data = self.text_search_engine.get_metadata(full_path)  
             else:
@@ -424,7 +458,12 @@ class TextModuleServer:
             )
 
     def handle_save_file(self, data):
-        """Saves the content of a text file sent from the frontend."""
+        """Saves the content of a text file sent from the frontend (Admin-only)."""
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_write_files', False):
+            print("[Security][TextModuleServer] Blocked non-admin text file write attempt")
+            return {"error": "Forbidden: read-only users cannot edit files"}
+
         file_path = (data or {}).get('file_path')
         text_content = (data or {}).get('text_content')
         if not isinstance(text_content, str):

@@ -71,12 +71,13 @@ def _normalize_text(s: str) -> str:
     return s
 
 class CommonFilters:
-    def __init__(self, engine, metadata_engine, common_socket_events, media_directory, db_schema):
+    def __init__(self, engine, metadata_engine, common_socket_events, media_directory, db_schema, user_id_provider=None):
         self.engine = engine
         self.metadata_engine = metadata_engine
         self.common_socket_events = common_socket_events
         self.media_directory = media_directory
         self.db_schema = db_schema
+        self.user_id_provider = user_id_provider
 
         self.embedding_gathering_callback = EmbeddingGatheringCallback(self.common_socket_events.show_search_status, name="")
         self.meta_embedding_gathering_callback = ArbitraryProgressCallback(self.common_socket_events.show_search_status, name="metadata")   
@@ -279,7 +280,14 @@ class CommonFilters:
         # mean_score = np.mean([r for r in all_ratings if r is not None]) if any(r is not None for r in all_ratings) else 0
         # all_ratings = [r if r is not None else mean_score for r in all_ratings]
 
-        items = self.db_schema.query.with_entities(self.db_schema.file_path, self.db_schema.user_rating, self.db_schema.model_rating).filter(self.db_schema.file_path.in_(all_files)).all()
+        q = self.db_schema.query.with_entities(
+            self.db_schema.file_path, self.db_schema.user_rating, self.db_schema.model_rating
+        ).filter(self.db_schema.file_path.in_(all_files))
+        if self.user_id_provider is not None and hasattr(self.db_schema, 'user_id'):
+            uid = self.user_id_provider()
+            if uid is not None:
+                q = q.filter(self.db_schema.user_id == uid)
+        items = q.all()
         path_to_rating = {item.file_path: item.user_rating if item.user_rating is not None else item.model_rating for item in items}
         all_ratings = [path_to_rating.get(f) for f in all_files]
         

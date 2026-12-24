@@ -10,6 +10,9 @@ from omegaconf import OmegaConf
 
 from anagnorisis_core.storage.file_paths import PathTraversalError
 from src.app_factory.security_manager import SecurityManager
+from src.user_context import get_current_user, get_current_user_id, get_user_paths
+
+SUPPORTS_MULTI_USER = True
 
 from anagnorisis_core.search.content_search import get_content_search
 from src.socket_events import CommonSocketEvents
@@ -92,11 +95,6 @@ class ImageModuleServer:
         self.cse.show_loading_status('Initializing universal evaluator for images module...')
         self.images_evaluator = UniversalEvaluator()
 
-        self.cse.show_loading_status('Loading universal evaluator model...')
-        self.images_evaluator.load(
-            os.path.join(self.cfg.main.personal_models_path, 'universal_evaluator.pt')
-        )
-
         self.cse.show_loading_status('Setting up file manager...')
         self.file_manager = FileManager(
             app=self.app,
@@ -123,6 +121,7 @@ class ImageModuleServer:
             common_socket_events=self.cse,
             media_directory=self.media_directory,
             db_schema=main_db_models.FilesLibrary,
+            user_id_provider=get_current_user_id,
         )
 
         # Bind all Socket.IO events to their respective class methods
@@ -185,8 +184,6 @@ class ImageModuleServer:
             interval_minutes=rating_update_interval,
             fn=_check_and_submit_rating,
             name='Images: rate unrated files',
-            check_fn=lambda: self.images_evaluator.hash is not None
-            and len(self.file_manager.get_unrated_files(self.images_evaluator.hash)) > 0,
         )
 
         # Descriptions and metadata embeddings are filled by the app-wide
@@ -335,10 +332,10 @@ class ImageModuleServer:
     # MODEL RATING PIPELINE
     # ------------------------------------------------------------------
 
-    def update_model_ratings(self, files_list, ctx=None):
+    def update_model_ratings(self, files_list, ctx=None, *, user_id=None, model_path=None):
         """
         Re-compute AI model ratings for the given files and persist them into
-        FilesLibrary (keyed by file_path).
+        FilesLibrary (keyed by user_id + file_path).
 
         Images-specific pipeline (kept from the legacy module):
           1. Compute SigLIP embeddings (fast — disk-cached).
@@ -346,7 +343,7 @@ class ImageModuleServer:
           3. Build a text description (incl. proxy section) + Jina embedding.
           4. Predict with the universal evaluator and persist.
         """
-        print('[ImageModuleServer] update_model_ratings')
+        print(f'[ImageModuleServer] update_model_ratings (user_id={user_id})')
 
         _progress = [0.0]
 
@@ -362,7 +359,15 @@ class ImageModuleServer:
 
         _embedding_callback = EmbeddingGatheringCallback(_status)
 
-        if self.images_evaluator.hash is None:
+        if user_id is None:
+            user_id = get_current_user_id()
+        if user_id is None:
+            return
+        if model_path:
+            model_hash = self.images_evaluator.load_if_exists(model_path)
+        else:
+            model_hash = self.images_evaluator.hash
+        if model_hash is None:
             print('[ImageModuleServer] Universal evaluator not trained yet. Skipping model rating update.')
             return
 
@@ -422,18 +427,21 @@ class ImageModuleServer:
             _check_if_paused()
             model_rating = float(model_ratings[ind])
 
-            db_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            db_item = main_db_models.FilesLibrary.query.filter_by(
+                user_id=user_id, file_path=full_path
+            ).first()
             if db_item:
                 db_item.model_rating = model_rating
-                db_item.model_hash = self.images_evaluator.hash
+                db_item.model_hash = model_hash
                 update_items.append(db_item)
             else:
                 file_data = {
+                    "user_id": user_id,
                     "hash": files_list_hash_map[full_path],
                     "hash_algorithm": self.images_search_engine.get_hash_algorithm(),
                     "file_path": full_path,
                     "model_rating": model_rating,
-                    "model_hash": self.images_evaluator.hash,
+                    "model_hash": model_hash,
                 }
                 new_items.append(main_db_models.FilesLibrary(**file_data))
 
@@ -510,16 +518,32 @@ class ImageModuleServer:
             "rating": self.common_filters.filter_by_rating,
         }
 
+        current_user = get_current_user()
+        current_uid = getattr(current_user, 'id', None)
+        user_model_hash = (
+            self.images_evaluator.get_model_hash_for_path(
+                get_user_paths(current_user, app=self.app).evaluator_model_path
+            )
+            if current_user is not None and not getattr(current_user, 'is_ephemeral', False)
+            else None
+        )
+
         # Gather domain-specific file information (single-arg, per FileManager contract)
         def get_file_info(full_path):
-            files_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            files_item = (
+                main_db_models.FilesLibrary.query.filter_by(
+                    user_id=current_uid, file_path=full_path
+                ).first()
+                if current_uid is not None
+                else None
+            )
             user_rating = files_item.user_rating if files_item else None
             model_rating = files_item.model_rating if files_item else None
             rating_is_stale = (
                 model_rating is not None
-                and self.images_evaluator.hash is not None
+                and user_model_hash is not None
                 and files_item is not None
-                and files_item.model_hash != self.images_evaluator.hash
+                and files_item.model_hash != user_model_hash
             )
 
             file_data = self.images_search_engine.get_metadata(full_path)
@@ -542,12 +566,21 @@ class ImageModuleServer:
         return self.file_manager.get_files(**input_params)
 
     def handle_move_files(self, data):
-        """Move selected files to a target folder (VFS-aware).
+        """Move selected files to a target folder (VFS-aware, Admin-only).
 
         Handles conflict resolution via numeric suffixes, moves associated
         .meta sidecars, and reports progress/errors back to the client.
         """
         sid = getattr(request, 'sid', None)
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_write_files', False):
+            print("[Security][ImageModuleServer] Blocked non-admin move_files attempt")
+            self.socketio.emit(
+                'emit_images_page_show_error',
+                {'message': 'Forbidden: read-only users cannot move files.'},
+                room=sid,
+            )
+            return {'error': 'Forbidden'}
         try:
             files = (data or {}).get('files') or []
             target_folder = (data or {}).get('target_folder', '')
@@ -623,11 +656,12 @@ class ImageModuleServer:
                             except Exception as meta_error:
                                 print(f"Warning: Failed to move .meta file for {file_path}: {meta_error}")
 
-                    # Update database entry if exists
+                    # Update database entries across all users so ratings follow the moved file
                     new_full_path = vfs.join_fs_url(target_base_url, dest_path_in_fs)
-                    db_item = main_db_models.FilesLibrary.query.filter_by(file_path=file_path).first()
-                    if db_item:
-                        db_item.file_path = new_full_path
+                    db_items = main_db_models.FilesLibrary.query.filter_by(file_path=file_path).all()
+                    if db_items:
+                        for db_item in db_items:
+                            db_item.file_path = new_full_path
                         main_db_models.db.session.commit()
 
                 except Exception as e:
@@ -664,6 +698,10 @@ class ImageModuleServer:
         file_manager.open_file_in_folder(authz.local_path)
 
     def handle_send_file_to_trash(self, file_path):
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_write_files', False):
+            print("[Security][ImageModuleServer] Blocked non-admin trash request")
+            return {'error': 'Forbidden'}
         try:
             authz = SecurityManager.authorize_path(self.app, file_path, require_local=True)
         except PathTraversalError as exc:
@@ -689,6 +727,10 @@ class ImageModuleServer:
         )
 
     def handle_update_path_to_media_folder(self, new_path):
+        user = get_current_user()
+        if user is None or not getattr(user, 'is_admin', False):
+            print("[Security][ImageModuleServer] Blocked non-admin media folder update")
+            return {'error': 'Forbidden'}
         try:
             authz = SecurityManager.authorize_path(self.app, new_path)
         except PathTraversalError as exc:

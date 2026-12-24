@@ -7,6 +7,9 @@ from omegaconf import OmegaConf
 
 from anagnorisis_core.storage.file_paths import PathTraversalError
 from src.app_factory.security_manager import SecurityManager
+from src.user_context import get_current_user, get_current_user_id, get_user_paths
+
+SUPPORTS_MULTI_USER = True
 
 from anagnorisis_core.search.content_search import get_content_search
 from src.socket_events import CommonSocketEvents
@@ -85,11 +88,6 @@ class MusicModuleServer:
         self.cse.show_loading_status('Initializing universal evaluator for music module...')
         self.music_evaluator = UniversalEvaluator()
 
-        self.cse.show_loading_status('Loading universal evaluator model...')
-        self.music_evaluator.load(
-            os.path.join(self.cfg.main.personal_models_path, 'universal_evaluator.pt')
-        )
-
         self.cse.show_loading_status('Setting up file manager...')
         self.file_manager = FileManager(
             app=self.app,
@@ -116,6 +114,7 @@ class MusicModuleServer:
             common_socket_events=self.cse,
             media_directory=self.media_directory,
             db_schema=main_db_models.FilesLibrary,
+            user_id_provider=get_current_user_id,
         )
 
         # Bind all Socket.IO events to their respective class methods
@@ -172,8 +171,6 @@ class MusicModuleServer:
             interval_minutes=rating_update_interval,
             fn=_check_and_submit_rating,
             name='Music: rate unrated files',
-            check_fn=lambda: self.music_evaluator.hash is not None
-            and len(self.file_manager.get_unrated_files(self.music_evaluator.hash)) > 0,
         )
 
         # Descriptions and metadata embeddings are filled by the app-wide
@@ -340,10 +337,10 @@ class MusicModuleServer:
     # MODEL RATING PIPELINE
     # ------------------------------------------------------------------
 
-    def update_model_ratings(self, files_list, ctx=None):
+    def update_model_ratings(self, files_list, ctx=None, *, user_id=None, model_path=None):
         """
         Re-compute AI model ratings for the given files and persist them into
-        FilesLibrary (keyed by file_path).
+        FilesLibrary (keyed by user_id + file_path).
 
         Music-specific pipeline (kept from the legacy module):
           1. Compute CLAP audio embeddings (fast — disk-cached).
@@ -351,7 +348,7 @@ class MusicModuleServer:
           3. Build a text description (incl. proxy section) + Jina embedding.
           4. Predict with the universal evaluator and persist.
         """
-        print('[MusicModuleServer] update_model_ratings')
+        print(f'[MusicModuleServer] update_model_ratings (user_id={user_id})')
 
         _progress = [0.0]
 
@@ -367,8 +364,16 @@ class MusicModuleServer:
 
         _embedding_callback = EmbeddingGatheringCallback(_status)
 
+        if user_id is None:
+            user_id = get_current_user_id()
+        if user_id is None:
+            return
+        if model_path:
+            model_hash = self.music_evaluator.load_if_exists(model_path)
+        else:
+            model_hash = self.music_evaluator.hash
         # Skip if the universal evaluator has not been trained yet
-        if self.music_evaluator.hash is None:
+        if model_hash is None:
             print('[MusicModuleServer] Universal evaluator not trained yet. Skipping model rating update.')
             return
 
@@ -425,18 +430,21 @@ class MusicModuleServer:
             _check_if_paused()
             model_rating = float(model_ratings[ind])
 
-            db_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            db_item = main_db_models.FilesLibrary.query.filter_by(
+                user_id=user_id, file_path=full_path
+            ).first()
             if db_item:
                 db_item.model_rating = model_rating
-                db_item.model_hash = self.music_evaluator.hash
+                db_item.model_hash = model_hash
                 update_items.append(db_item)
             else:
                 file_data = {
+                    "user_id": user_id,
                     "hash": files_list_hash_map[full_path],
                     "hash_algorithm": self.music_search_engine.get_hash_algorithm(),
                     "file_path": full_path,
                     "model_rating": model_rating,
-                    "model_hash": self.music_evaluator.hash,
+                    "model_hash": model_hash,
                 }
                 new_items.append(main_db_models.FilesLibrary(**file_data))
 
@@ -453,24 +461,26 @@ class MusicModuleServer:
     # PLAY-TRACKING HELPERS (MusicLibrary, joined by file_path)
     # ------------------------------------------------------------------
 
-    def _get_or_create_play_record(self, file_path, file_hash):
-        """Return the MusicLibrary play-tracking row for file_path, reclaiming a
-        legacy hash-keyed row if one exists, or creating a minimal one.
+    def _get_or_create_play_record(self, file_path, file_hash, *, user_id=None):
+        """Return the MusicLibrary play-tracking row for (user_id, file_path),
+        reclaiming a legacy hash-keyed row if one exists, or creating a minimal one.
 
         Legacy rows (written by the pre-refactor code) were keyed by ``hash``
         and may have a NULL/stale ``file_path``, so a plain ``filter_by(file_path=...)``
         would miss them — resetting play counters and risking an IntegrityError on the
-        unique ``hash`` constraint when a duplicate row is inserted. We therefore fall
-        back to a hash lookup and backfill the new ``file_path`` key in place.
+        unique ``(user_id, hash)`` constraint when a duplicate row is inserted. We therefore
+        fall back to a hash lookup and backfill the new ``file_path`` key in place.
         """
-        record = db_models.MusicLibrary.query.filter_by(file_path=file_path).first()
+        uid = user_id if user_id is not None else get_current_user_id()
+        record = db_models.MusicLibrary.query.filter_by(user_id=uid, file_path=file_path).first()
         if record is None and file_hash is not None:
-            record = db_models.MusicLibrary.query.filter_by(hash=file_hash).first()
+            record = db_models.MusicLibrary.query.filter_by(user_id=uid, hash=file_hash).first()
             if record is not None:
                 record.file_path = file_path  # reclaim legacy row under the new key
 
         if record is None:
             record = db_models.MusicLibrary(
+                user_id=uid,
                 hash=file_hash,
                 hash_algorithm=self.music_search_engine.get_hash_algorithm(),
                 file_path=file_path,
@@ -515,19 +525,36 @@ class MusicModuleServer:
 
             return durations
 
+        current_user = get_current_user()
+        current_uid = getattr(current_user, 'id', None)
+        user_model_hash = (
+            self.music_evaluator.get_model_hash_for_path(
+                get_user_paths(current_user, app=self.app).evaluator_model_path
+            )
+            if current_user is not None and not getattr(current_user, 'is_ephemeral', False)
+            else None
+        )
+
         def filter_by_recommendation(all_files, text_query):
             all_paths = list(all_files)
 
             self.cse.show_search_status("Filtering by recommendation: loading play data from DB")
-            music_data = db_models.MusicLibrary.query.with_entities(
-                db_models.MusicLibrary.file_path,
-                db_models.MusicLibrary.hash,
-                db_models.MusicLibrary.user_rating,
-                db_models.MusicLibrary.model_rating,
-                db_models.MusicLibrary.full_play_count,
-                db_models.MusicLibrary.skip_count,
-                db_models.MusicLibrary.last_played,
-            ).filter(db_models.MusicLibrary.file_path.in_(all_paths)).all()
+            music_data = (
+                db_models.MusicLibrary.query.with_entities(
+                    db_models.MusicLibrary.file_path,
+                    db_models.MusicLibrary.hash,
+                    db_models.MusicLibrary.user_rating,
+                    db_models.MusicLibrary.model_rating,
+                    db_models.MusicLibrary.full_play_count,
+                    db_models.MusicLibrary.skip_count,
+                    db_models.MusicLibrary.last_played,
+                ).filter(
+                    db_models.MusicLibrary.user_id == current_uid,
+                    db_models.MusicLibrary.file_path.in_(all_paths),
+                ).all()
+                if current_uid is not None
+                else []
+            )
 
             # Reclaim legacy hash-keyed rows (stale/NULL file_path) so their play data
             # participates in the recommendation sort. Compute hashes only for the paths
@@ -535,7 +562,7 @@ class MusicModuleServer:
             covered_paths = {row.file_path for row in music_data}
             missing_paths = [p for p in all_paths if p not in covered_paths]
             legacy_rows = []
-            if missing_paths:
+            if missing_paths and current_uid is not None:
                 hash_to_path = {}
                 for p in missing_paths:
                     h = self.music_search_engine.get_file_hash(p)
@@ -550,18 +577,28 @@ class MusicModuleServer:
                         db_models.MusicLibrary.full_play_count,
                         db_models.MusicLibrary.skip_count,
                         db_models.MusicLibrary.last_played,
-                    ).filter(db_models.MusicLibrary.hash.in_(list(hash_to_path.keys()))).all()
+                    ).filter(
+                        db_models.MusicLibrary.user_id == current_uid,
+                        db_models.MusicLibrary.hash.in_(list(hash_to_path.keys())),
+                    ).all()
                     # Re-key legacy rows by their canonical path so they merge below.
                     legacy_rows = [
                         (hash_to_path[r.hash], r) for r in legacy_rows if r.hash in hash_to_path
                     ]
 
             # Ratings live in FilesLibrary; merge them onto the play-tracking rows.
-            rating_data = main_db_models.FilesLibrary.query.with_entities(
-                main_db_models.FilesLibrary.file_path,
-                main_db_models.FilesLibrary.user_rating,
-                main_db_models.FilesLibrary.model_rating,
-            ).filter(main_db_models.FilesLibrary.file_path.in_(all_paths)).all()
+            rating_data = (
+                main_db_models.FilesLibrary.query.with_entities(
+                    main_db_models.FilesLibrary.file_path,
+                    main_db_models.FilesLibrary.user_rating,
+                    main_db_models.FilesLibrary.model_rating,
+                ).filter(
+                    main_db_models.FilesLibrary.user_id == current_uid,
+                    main_db_models.FilesLibrary.file_path.in_(all_paths),
+                ).all()
+                if current_uid is not None
+                else []
+            )
 
             # Start from play-tracking rows (carry full_play_count / skip_count / last_played)
             path_to_data = {
@@ -620,25 +657,37 @@ class MusicModuleServer:
 
         # Gather domain-specific file information (single-arg, per FileManager contract)
         def get_file_info(full_path):
-            # Ratings come from FilesLibrary
-            files_item = main_db_models.FilesLibrary.query.filter_by(file_path=full_path).first()
+            # Ratings come from FilesLibrary (scoped to current user)
+            files_item = (
+                main_db_models.FilesLibrary.query.filter_by(
+                    user_id=current_uid, file_path=full_path
+                ).first()
+                if current_uid is not None
+                else None
+            )
             user_rating = files_item.user_rating if files_item else None
             model_rating = files_item.model_rating if files_item else None
             rating_is_stale = (
                 model_rating is not None
-                and self.music_evaluator.hash is not None
+                and user_model_hash is not None
                 and files_item is not None
-                and files_item.model_hash != self.music_evaluator.hash
+                and files_item.model_hash != user_model_hash
             )
 
-            # Play-tracking comes from MusicLibrary. Prefer the file_path key; fall back
-            # to a hash lookup so legacy hash-keyed rows (with a stale/NULL file_path)
-            # still surface their play data in the grid.
-            play_item = db_models.MusicLibrary.query.filter_by(file_path=full_path).first()
-            if play_item is None:
-                file_hash = self.music_search_engine.get_file_hash(full_path)
-                if file_hash is not None:
-                    play_item = db_models.MusicLibrary.query.filter_by(hash=file_hash).first()
+            # Play-tracking comes from MusicLibrary (scoped to current user). Prefer
+            # the file_path key; fall back to a hash lookup so legacy hash-keyed rows
+            # (with a stale/NULL file_path) still surface their play data in the grid.
+            play_item = None
+            if current_uid is not None:
+                play_item = db_models.MusicLibrary.query.filter_by(
+                    user_id=current_uid, file_path=full_path
+                ).first()
+                if play_item is None:
+                    file_hash = self.music_search_engine.get_file_hash(full_path)
+                    if file_hash is not None:
+                        play_item = db_models.MusicLibrary.query.filter_by(
+                            user_id=current_uid, hash=file_hash
+                        ).first()
 
             last_played = "Never"
             full_play_count = 0
@@ -684,7 +733,14 @@ class MusicModuleServer:
         audiofile_data = self.music_search_engine.get_metadata(canonical_path)
         audiofile_data['hash'] = self.music_search_engine.get_file_hash(canonical_path)
 
-        files_item = main_db_models.FilesLibrary.query.filter_by(file_path=canonical_path).first()
+        uid = get_current_user_id()
+        files_item = (
+            main_db_models.FilesLibrary.query.filter_by(
+                user_id=uid, file_path=canonical_path
+            ).first()
+            if uid is not None
+            else None
+        )
         audiofile_data['user_rating'] = files_item.user_rating if files_item else None
         audiofile_data['model_rating'] = files_item.model_rating if files_item else None
         audiofile_data['file_path'] = file_path
@@ -711,10 +767,13 @@ class MusicModuleServer:
             print(f"[Security][MusicModuleServer] Blocked unauthorized play rate update: {exc}")
             return {'error': 'Forbidden'}
 
+        user = get_current_user()
+        if user is None or getattr(user, 'is_ephemeral', False):
+            return
         canonical_path = authz.normalized_url
         print('[MusicModuleServer] Set song play rate:', canonical_path, skip_score_change)
         file_hash = self.music_search_engine.get_file_hash(canonical_path)
-        song = self._get_or_create_play_record(canonical_path, file_hash)
+        song = self._get_or_create_play_record(canonical_path, file_hash, user_id=user.id)
 
         if skip_score_change == 1:
             song.full_play_count = (song.full_play_count or 0) + 1
@@ -740,9 +799,12 @@ class MusicModuleServer:
             print(f"[Security][MusicModuleServer] Blocked unauthorized song_start_playing: {exc}")
             return {'error': 'Forbidden'}
 
+        user = get_current_user()
+        if user is None or getattr(user, 'is_ephemeral', False):
+            return
         canonical_path = authz.normalized_url
         file_hash = self.music_search_engine.get_file_hash(canonical_path)
-        song = self._get_or_create_play_record(canonical_path, file_hash)
+        song = self._get_or_create_play_record(canonical_path, file_hash, user_id=user.id)
 
         song.last_played = datetime.datetime.now()
         db_models.db.session.commit()
@@ -755,6 +817,10 @@ class MusicModuleServer:
         )
 
     def handle_update_path_to_media_folder(self, new_path):
+        user = get_current_user()
+        if user is None or not getattr(user, 'is_admin', False):
+            print("[Security][MusicModuleServer] Blocked non-admin media folder update")
+            return {'error': 'Forbidden'}
         try:
             authz = SecurityManager.authorize_path(self.app, new_path)
         except PathTraversalError as exc:

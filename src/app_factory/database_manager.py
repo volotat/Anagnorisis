@@ -32,6 +32,7 @@ class DatabaseManager:
         """
         db_path = app.paths['database']
 
+        upgraded = False
         if not os.path.exists(db_path):
             print(f"Database not found at {db_path}. Creating database...")
             with app.app_context():
@@ -39,6 +40,14 @@ class DatabaseManager:
             print("Database created successfully.")
         else:
             print(f"Database found at {db_path}.")
+            with app.app_context():
+                # Ensure any brand-new tables (such as users, user_sessions,
+                # user_folder_permissions) exist and safely rebuild pre-multi-user
+                # library tables to add user_id + composite (user_id, hash)
+                # uniqueness before Alembic runs, avoiding SQLite unnamed
+                # constraint failures on older databases.
+                upgraded = cls._upgrade_legacy_single_user_tables(db_path)
+                db.create_all()
 
         migrations_dir = app.paths['migrations']
         print(f"Using migrations directory: {migrations_dir}")
@@ -52,6 +61,15 @@ class DatabaseManager:
 
             migrations_empty = not cls._has_migration_scripts(migrations_dir)
             db_has_tables = cls._db_has_data_tables(db_path)
+
+            if upgraded and not migrations_empty:
+                # Legacy tables were rebuilt in-place to match the current ORM
+                # metadata; stamp head so Alembic does not try to replay older
+                # single-user migrations against the upgraded tables.
+                from flask_migrate import stamp
+                stamp(directory=migrations_dir)
+                print("Stamped migrations head after multi-user table upgrade.")
+                return
 
             if migrations_empty and db_has_tables:
                 # The DB was created/restored independently of these (now fresh)
@@ -120,6 +138,79 @@ class DatabaseManager:
             return False
 
     @staticmethod
+    def _upgrade_legacy_single_user_tables(db_path) -> bool:
+        """Safely upgrade pre-multi-user library tables in an existing SQLite DB.
+
+        Older single-user databases had ``hash VARCHAR UNIQUE`` (often unnamed in
+        SQLite) and no ``user_id`` column. Rebuilding those tables in place inside
+        a transaction preserves every existing row (assigning ``user_id = 1`` so
+        first-user ``/setup`` adopts them cleanly) and avoids Alembic errors when
+        dropping unnamed SQLite unique constraints.
+        """
+        if not os.path.exists(db_path):
+            return False
+
+        import sqlite3
+        from sqlalchemy import inspect as sa_inspect
+
+        upgraded_any = False
+        inspector = sa_inspect(db.engine)
+        existing_tables = set(inspector.get_table_names())
+
+        for table_name, table in db.Model.metadata.tables.items():
+            if table_name not in existing_tables:
+                continue
+            if 'user_id' not in table.c:
+                continue
+            existing_cols = {c['name'] for c in inspector.get_columns(table_name)}
+            if 'user_id' in existing_cols:
+                continue
+
+            print(f"[DatabaseManager] Upgrading legacy table '{table_name}' for multi-user support...")
+            tmp_name = f"__legacy_upgrade_{table_name}"
+            common_cols = [c.name for c in table.columns if c.name in existing_cols and c.name != 'user_id']
+
+            # Create the new table schema under a temporary name using SQLAlchemy's
+            # exact DDL, copy all legacy rows with user_id=1, then swap atomically.
+            with db.engine.begin() as conn:
+                conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+                conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{tmp_name}"')
+                orig_name = table.name
+                try:
+                    # Compile CREATE TABLE DDL for the target schema and redirect to tmp_name
+                    from sqlalchemy.schema import CreateTable
+                    ddl = str(CreateTable(table).compile(dialect=db.engine.dialect))
+                    ddl = ddl.replace(f'CREATE TABLE {orig_name}', f'CREATE TABLE "{tmp_name}"', 1)
+                    ddl = ddl.replace(f'CREATE TABLE "{orig_name}"', f'CREATE TABLE "{tmp_name}"', 1)
+                    conn.exec_driver_sql(ddl)
+
+                    quoted_common = ", ".join(f'"{c}"' for c in common_cols)
+                    if quoted_common:
+                        insert_cols = f'"user_id", {quoted_common}'
+                        select_cols = f'1, {quoted_common}'
+                    else:
+                        insert_cols = '"user_id"'
+                        select_cols = '1'
+                    conn.exec_driver_sql(
+                        f'INSERT INTO "{tmp_name}" ({insert_cols}) '
+                        f'SELECT {select_cols} FROM "{orig_name}"'
+                    )
+                    conn.exec_driver_sql(f'DROP TABLE "{orig_name}"')
+                    conn.exec_driver_sql(f'ALTER TABLE "{tmp_name}" RENAME TO "{orig_name}"')
+
+                    # Recreate non-unique indexes declared on the SQLAlchemy table
+                    for idx in table.indexes:
+                        from sqlalchemy.schema import CreateIndex
+                        conn.exec_driver_sql(str(CreateIndex(idx, if_not_exists=True).compile(dialect=db.engine.dialect)))
+                finally:
+                    conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+            upgraded_any = True
+            print(f"[DatabaseManager] Upgraded '{table_name}' ({len(common_cols)} columns preserved).")
+
+        return upgraded_any
+
+    @staticmethod
     def _clear_alembic_version(db_path):
         """Empty the alembic_version bookkeeping table.
 
@@ -142,10 +233,11 @@ class DatabaseManager:
     @classmethod
     def _register_csv_routes(cls, app):
         @app.route('/export_database_csv')
-        @app.auth_decorator
+        @app.admin_required
         def export_database_csv():
             """
             Exports all database tables to a CSV file, excluding BLOB data, and sends it as a response.
+            Admin-only: contains cross-user ratings and application metadata.
             """
             # Exclude embedding column
             csv_data = export_db_to_csv(db.session, excluded_columns=['embedding', 'chunk_embeddings'])  

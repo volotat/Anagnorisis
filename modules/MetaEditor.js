@@ -7,7 +7,9 @@ export default class MetaEditor {
       throw new Error('MetaEditor requires { api: { load(filePath, cb), save(filePath, content) } }');
     }
     this.api = api;
-    this.readOnly = !!readOnly;
+    // Non-admin users are read-only on objective .meta files (server enforces this too)
+    const userCanEditMeta = !window.ANAGNORISIS_USER || window.ANAGNORISIS_USER.canEditMeta !== false;
+    this.readOnly = !!readOnly || !userCanEditMeta;
     this.currentFilePath = null;
     this._listenerCleanup = null;
     this.textareaPlaceholder = `Loading...
@@ -92,8 +94,10 @@ If you open this for the first time, the omni-descriptor model will try to gener
 
   async open({ filePath, displayName, readOnly } = {}) {
     this.currentFilePath = filePath;
-    // Allow per-open override; fallback to constructor flag
-    if (typeof readOnly === 'boolean') this._applyReadOnly(readOnly);
+    // Allow per-open override, but never allow editing if the current user cannot edit .meta
+    const userCanEditMeta = !window.ANAGNORISIS_USER || window.ANAGNORISIS_USER.canEditMeta !== false;
+    if (typeof readOnly === 'boolean') this._applyReadOnly(readOnly || !userCanEditMeta);
+    else if (!userCanEditMeta) this._applyReadOnly(true);
     this.$title.textContent = `${displayName || filePath}${this.readOnly ? ' (read-only)' : ''}`;
 
     // Reset UI

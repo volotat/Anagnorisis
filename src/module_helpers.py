@@ -13,6 +13,7 @@ import random
 
 from anagnorisis_core.storage.file_paths import PathTraversalError
 from src.app_factory.security_manager import SecurityManager
+from src.user_context import get_current_user
 
 # ---------------------------------------------------------------------------
 # .meta file handlers + full description handler
@@ -58,6 +59,12 @@ def register_meta_handlers(socketio, module_name, metadata_search):
 
     @socketio.on(f'{prefix}_save_external_metadata_file_content')
     def save_external_metadata_file_content(data):
+        # .meta sidecars hold objective shared metadata; only Admins may edit them.
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_edit_meta', False):
+            print("[Security] Blocked non-admin .meta write attempt")
+            return {"error": "Forbidden: read-only user cannot modify metadata files"}
+
         file_path = (data or {}).get('file_path', '')
         metadata_content = (data or {}).get('metadata_content', '')
         try:
@@ -188,32 +195,78 @@ def make_scheduled_embedding_check(app, label, file_manager: FileManager, engine
     return _check_and_submit_embedding
 
 def make_scheduled_rating_check(app, label, file_manager: FileManager, evaluator, cfg, cfg_key, update_model_ratings_fn):
-    """Return a callable for ``Scheduler`` that submits rating tasks.
+    """Return a callable for ``Scheduler`` that submits per-user rating tasks.
+
+    Iterates over every active permanent user who has trained a personal
+    ``universal_evaluator.pt`` inside ``project_config/users/<username>/models/``,
+    checks only files inside that user's allowed folders, and scores them with
+    that user's own model checkpoint.
 
     Args:
         app:                      Flask app (must have ``app.task_manager``).
         label:                    Human label, e.g. ``"Images"``.
         file_manager:             FileManager instance for this module.
-        evaluator:                Evaluator instance (must have ``.hash``).
+        evaluator:                UniversalEvaluator proxy instance.
         cfg:                      OmegaConf config object.
         cfg_key:                  Config prefix, e.g. ``"images"``.
-        update_model_ratings_fn:  The module's ``update_model_ratings()`` callable.
+        update_model_ratings_fn:  Callable ``(files_list, ctx=..., user_id=..., model_path=...)``.
     """
+    from src.db_models import User
+    from src.user_context import get_user_allowed_roots, get_user_paths
+
     def _check_and_submit_rating():
-        if evaluator.hash is None:
-            return
-        candidates = file_manager.get_unrated_files(evaluator.hash)
-        total = len(candidates)
-        base_name = f'{label}: rate unrated files'
-        batch_size = OmegaConf.select(cfg, f'{cfg_key}.rating_update_batch_size', default=None)
-        batch_size = min(batch_size, total) if batch_size else total
-        count_str = f"{batch_size} of {total}" if batch_size < total else f"{total}"
+        with app.app_context():
+            users = User.query.filter_by(is_active_flag=True).all()
+            if not users:
+                return
 
-        def task(ctx):
-            files_list = candidates[:batch_size]
-            ctx.update(0.0, f'Rating {len(files_list)} of {total} files...')
-            update_model_ratings_fn(files_list, ctx=ctx)
+            last_task_id = None
+            batch_cfg = OmegaConf.select(cfg, f'{cfg_key}.rating_update_batch_size', default=None)
 
-        return app.task_manager.submit(f'{base_name} ({count_str})', task)
+            for user in users:
+                if not getattr(user, 'can_train_model', False):
+                    continue
+                user_paths = get_user_paths(user, app=app, create=False)
+                model_path = user_paths.evaluator_model_path
+                model_hash = evaluator.get_model_hash_for_path(model_path)
+                if model_hash is None:
+                    continue  # this user has not trained a personal evaluator yet
+
+                allowed_roots = None if user.is_admin else get_user_allowed_roots(app, user)
+                if allowed_roots is not None and not allowed_roots:
+                    continue
+
+                candidates = file_manager.get_unrated_files(
+                    model_hash,
+                    user_id=user.id,
+                    allowed_roots=allowed_roots,
+                )
+                total = len(candidates)
+                if total == 0:
+                    continue
+
+                batch_size = min(batch_cfg, total) if batch_cfg else total
+                count_str = f"{batch_size} of {total}" if batch_size < total else f"{total}"
+                uid = user.id
+                uname = user.username
+                mpath = model_path
+                batch_files = list(candidates[:batch_size])
+
+                def _make_task(files_list, target_uid, target_mpath, target_total):
+                    def task(ctx):
+                        ctx.update(0.0, f'Rating {len(files_list)} of {target_total} files...')
+                        update_model_ratings_fn(
+                            files_list,
+                            ctx=ctx,
+                            user_id=target_uid,
+                            model_path=target_mpath,
+                        )
+                    return task
+
+                last_task_id = app.task_manager.submit(
+                    f'{label}: rate unrated files [{uname}] ({count_str})',
+                    _make_task(batch_files, uid, mpath, total),
+                )
+            return last_task_id
 
     return _check_and_submit_rating

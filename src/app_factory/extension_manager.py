@@ -3,10 +3,11 @@ import time
 import traceback
 from importlib import import_module
 from contextlib import contextmanager
-from flask import render_template
+from flask import abort, render_template
 from src.db_models import db
 from src.task_manager import TaskManager
 from src.socket_events import CommonSocketEvents
+from src.user_context import get_allowed_module_names, get_current_user
 
 class ExtensionManager:
     """Manages dynamic discovery, DB model binding, and background initialization of app modules."""
@@ -54,7 +55,12 @@ class ExtensionManager:
         def import_database_csv(csv_data):
             """
             Handles the import of data from a CSV string into the database.
+            Admin-only: mutates database rows across tables.
             """
+            user = get_current_user()
+            if user is None or not getattr(user, 'can_manage_db', False):
+                print('[Security] Blocked non-admin CSV database import attempt')
+                return {'error': 'Forbidden: admin permission required'}
             print('Importing the database from csv')
             from src.db_models import import_db_from_csv
             import_db_from_csv(db.session, csv_data)
@@ -69,6 +75,9 @@ class ExtensionManager:
         Starts initialization in a SINGLE background thread to avoid import race conditions.
         """
         extension_names = cls.get_extension_names(app.root_folder)
+        app.extension_names = list(extension_names)
+        if not hasattr(app, 'multi_user_modules'):
+            app.multi_user_modules = set()
         MODULE_STATUS = {name: False for name in extension_names}
 
         # Filter valid extensions first
@@ -81,6 +90,9 @@ class ExtensionManager:
         for extension_name in valid_extensions:
             # We bind extension_name as a default arg to capture it in the closure
             def view_wrapper(name=extension_name):
+                user = get_current_user()
+                if name not in get_allowed_module_names(app, user, extension_names):
+                    abort(403)
                 if not MODULE_STATUS.get(name, False):
                     return render_template('loading.html', module_name=name)
                 else:
@@ -135,6 +147,8 @@ class ExtensionManager:
                 })
                 
                 module = import_module(serve_module_path)
+                if getattr(module, 'SUPPORTS_MULTI_USER', False):
+                    app.multi_user_modules.add(ext_name)
 
                 # This is the heavy blocking call.
                 # We wrap it to allow it to register routes even though the app is running.

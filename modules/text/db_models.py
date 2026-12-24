@@ -5,8 +5,12 @@ from sqlalchemy.types import DateTime # Import DateTime type explicitly
 
 # Define the database model for text files
 class TextLibrary(db.Model):
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'hash'),
+    )
     id = db.Column(db.Integer, unique=True, primary_key=True)
-    hash = db.Column(db.String, nullable=True, unique=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True, server_default='1', default=1)
+    hash = db.Column(db.String, nullable=True)
     hash_algorithm = db.Column(db.String, nullable=True, default=None)
     file_path = db.Column(db.String, nullable=True) # Relative path within media directory
     user_rating = db.Column(db.Float, nullable=True) # For future rating feature

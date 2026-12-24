@@ -18,6 +18,8 @@ import transformers
 #import llm_engine
 
 from flask import request
+from omegaconf import OmegaConf
+from src.user_context import get_current_user, get_user_paths
 
 from sklearn.model_selection import train_test_split
 from tqdm import tqdm
@@ -53,9 +55,9 @@ def init_socket_events(socketio, cfg=None, app=None, data_folder='./project_data
 
     task_manager = app.task_manager
 
-    def _make_train_callback(ctx, train_accuracy_hist, test_accuracy_hist):
-        """Return a training progress callback that feeds both the Train page chart
-        and the Task Manager modal."""
+    def _make_train_callback(ctx, train_accuracy_hist, test_accuracy_hist, user_room):
+        """Return a training progress callback that feeds both this user's Train
+        page chart (scoped to *user_room*) and the Admin Task Manager modal."""
         last_emit = [0.0]
 
         def callback(status, percent, baseline_accuracy, train_accuracy=None, test_accuracy=None):
@@ -72,15 +74,21 @@ def init_socket_events(socketio, cfg=None, app=None, data_folder='./project_data
                     'train_accuracy_hist': list(train_accuracy_hist),
                     'test_accuracy_hist': list(test_accuracy_hist)
                 }
-                socketio.emit("emit_train_page_display_train_data", data)
+                socketio.emit("emit_train_page_display_train_data", data, room=user_room)
             ctx.update(percent, status)
 
         return callback
 
-    def _is_training_active():
-        """Check if any training task is currently queued or running."""
+    def _task_name_for_user(username: str) -> str:
+        return f'Train: universal evaluator ({username})'
+
+    def _is_training_active(username: str | None = None):
+        """Check if a training task for *username* is currently queued or running."""
         state = task_manager.get_state()
         all_tasks = ([state['active']] if state['active'] else []) + state['queued']
+        if username:
+            target = _task_name_for_user(username)
+            return any(t and t.get('name') == target for t in all_tasks)
         return any(
             t and t.get('name', '').startswith('Train:')
             for t in all_tasks
@@ -88,7 +96,11 @@ def init_socket_events(socketio, cfg=None, app=None, data_folder='./project_data
 
     @socketio.on("emit_train_page_get_training_status")
     def handle_emit_get_training_status(data=None):
-        socketio.emit("emit_train_page_status", {"active": _is_training_active()}, room=request.sid)
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_train_model', False):
+            socketio.emit("emit_train_page_status", {"active": False, "forbidden": True}, room=request.sid)
+            return
+        socketio.emit("emit_train_page_status", {"active": _is_training_active(user.username)}, room=request.sid)
 
     # ───────────────────────────────────────────────────────────────────────────
     # emit_train_page_start_music_evaluator_training and
@@ -102,25 +114,39 @@ def init_socket_events(socketio, cfg=None, app=None, data_folder='./project_data
 
     @socketio.on("emit_train_page_start_universal_evaluator_training")
     def handle_emit_start_universal_evaluator_training(data=None):
-        if _is_training_active():
+        user = get_current_user()
+        if user is None or not getattr(user, 'can_train_model', False):
+            return {"error": "Forbidden: training is not available for this account"}
+
+        if _is_training_active(user.username):
             socketio.emit("emit_train_page_status", {"active": True}, room=request.sid)
             return
+
+        user_paths = get_user_paths(user, app=app, create=True)
+        user_room = f"user:{user.id}"
+        username = user.username
+
+        # Clone config and point memory_path + personal_models_path strictly at
+        # this user's portable directory (project_config/users/<username>/).
+        user_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        user_cfg.main.memory_path = user_paths.memory
+        user_cfg.main.personal_models_path = user_paths.models
 
         max_steps = data.get('max_steps', None) if data else None
         time_budget_seconds = data.get('time_budget_seconds', None) if data else None
 
         def _task(ctx):
             hist_train, hist_test = [], []
-            cb = _make_train_callback(ctx, hist_train, hist_test)
-            socketio.emit("emit_train_page_status", {"active": True})
+            cb = _make_train_callback(ctx, hist_train, hist_test, user_room)
+            socketio.emit("emit_train_page_status", {"active": True}, room=user_room)
             try:
                 anagnorisis_core.ratings.training.train_universal_evaluator(
-                    cfg, cb,
+                    user_cfg, cb,
                     max_steps=max_steps,
                     time_budget_seconds=time_budget_seconds,
                 )
             finally:
-                socketio.emit("emit_train_page_status", {"active": False})
+                socketio.emit("emit_train_page_status", {"active": False}, room=user_room)
 
-        task_manager.submit('Train: universal evaluator', _task)
-        socketio.emit("emit_train_page_status", {"active": True})
+        task_manager.submit(_task_name_for_user(username), _task)
+        socketio.emit("emit_train_page_status", {"active": True}, room=user_room)

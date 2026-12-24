@@ -213,7 +213,8 @@ run_clean() {
             return 1
         fi
         if [[ -f "${log_file}" ]] && grep -q "All extensions initialized." "${log_file}"; then
-            if curl -fsS "http://127.0.0.1:${port}/" >/dev/null 2>&1; then
+            # On a brand-new empty DB, / redirects to /setup and /setup answers 200
+            if curl -fsS "http://127.0.0.1:${port}/setup" >/dev/null 2>&1; then
                 ready=true
                 break
             fi
@@ -228,13 +229,58 @@ run_clean() {
         return 1
     fi
 
-    # 6. Verify core pages return HTTP 200 (and not the loading screen).
-    echo "==> Checking core routes on clean instance..."
-    local routes=("/" "/images" "/music" "/text" "/videos" "/train" "/wiki/change_history.md")
+    # 6. Verify fresh unauthenticated lockdown, then complete /setup as initial Admin
+    #    and verify all core + admin routes return HTTP 200.
+    echo "==> Verifying initial lockdown (/ -> /setup, unauthenticated /socket.io -> 401)..."
+    local root_status
+    root_status="$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: text/html' "http://127.0.0.1:${port}/")"
+    if [[ "${root_status}" != "302" ]]; then
+        echo "ERROR: Expected unauthenticated / to redirect (302) to /setup, got ${root_status}" >&2
+        return 1
+    fi
+    local sio_unauth
+    sio_unauth="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/socket.io/?EIO=4&transport=polling")"
+    if [[ "${sio_unauth}" != "401" ]]; then
+        echo "ERROR: Expected unauthenticated /socket.io to return 401, got ${sio_unauth}" >&2
+        return 1
+    fi
+    echo "    OK  302  / (redirects to /setup before first admin exists)"
+    echo "    OK  401  /socket.io (blocked before login)"
+
+    local cookie_jar="${tmp_dir}/cookies.txt"
+    local setup_html="${tmp_dir}/setup.html"
+    curl -fsS -c "${cookie_jar}" "http://127.0.0.1:${port}/setup" -o "${setup_html}"
+    local csrf_token
+    csrf_token="$(sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' "${setup_html}" | head -n 1)"
+    if [[ -z "${csrf_token}" ]]; then
+        echo "ERROR: Could not extract CSRF token from /setup page." >&2
+        return 1
+    fi
+
+    echo "==> Completing one-time /setup as initial Admin (username: cleanadmin)..."
+    local setup_post_status
+    setup_post_status="$(curl -s -o /dev/null -w '%{http_code}' \
+        -b "${cookie_jar}" -c "${cookie_jar}" \
+        -X POST \
+        --data-urlencode "csrf_token=${csrf_token}" \
+        --data-urlencode "username=cleanadmin" \
+        --data-urlencode "display_name=Clean Admin" \
+        --data-urlencode "password=clean-test-pass-123" \
+        --data-urlencode "confirm_password=clean-test-pass-123" \
+        "http://127.0.0.1:${port}/setup")"
+    if [[ "${setup_post_status}" != "302" ]]; then
+        echo "ERROR: POST /setup returned HTTP ${setup_post_status} (expected 302)" >&2
+        tail -n 60 "${log_file}" >&2
+        return 1
+    fi
+    echo "    OK  302  POST /setup (created initial Admin & signed in)"
+
+    echo "==> Checking core + admin routes as signed-in Admin..."
+    local routes=("/" "/images" "/music" "/text" "/videos" "/train" "/account" "/admin" "/wiki/change_history.md")
     for route in "${routes[@]}"; do
         local body_file="${tmp_dir}/resp.html"
         local status
-        status="$(curl -s -o "${body_file}" -w '%{http_code}' "http://127.0.0.1:${port}${route}")"
+        status="$(curl -s -b "${cookie_jar}" -o "${body_file}" -w '%{http_code}' "http://127.0.0.1:${port}${route}")"
         if [[ "${status}" != "200" ]]; then
             echo "ERROR: Route ${route} returned HTTP ${status} (expected 200)" >&2
             tail -n 60 "${log_file}" >&2
@@ -248,14 +294,48 @@ run_clean() {
         echo "    OK  200  ${route}"
     done
 
-    # 7. Verify fresh project_config artifacts were created cleanly.
-    for required in "${cfg_dir}/database/project.db" "${cfg_dir}/config.yaml"; do
-        if [[ ! -f "${required}" ]]; then
-            echo "ERROR: Expected fresh file was not created: ${required}" >&2
+    # Verify authenticated Socket.IO polling (200) and real WebSocket upgrade (101)
+    # through Gunicorn gthread + simple-websocket + _SocketIOSecurityMiddleware.
+    local sio_poll
+    sio_poll="$(curl -s -b "${cookie_jar}" -o /dev/null -w '%{http_code}' \
+        "http://127.0.0.1:${port}/socket.io/?EIO=4&transport=polling")"
+    if [[ "${sio_poll}" != "200" ]]; then
+        echo "ERROR: Authenticated /socket.io polling returned HTTP ${sio_poll} (expected 200)" >&2
+        tail -n 60 "${log_file}" >&2
+        return 1
+    fi
+    local sio_ws
+    sio_ws="$(curl -s --max-time 3 -b "${cookie_jar}" -o /dev/null -w '%{http_code}' \
+        -H "Connection: Upgrade" \
+        -H "Upgrade: websocket" \
+        -H "Sec-WebSocket-Version: 13" \
+        -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+        "http://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket" || true)"
+    if [[ "${sio_ws}" != "101" ]]; then
+        echo "ERROR: Authenticated /socket.io WebSocket upgrade returned HTTP ${sio_ws} (expected 101)" >&2
+        tail -n 60 "${log_file}" >&2
+        return 1
+    fi
+    if ! grep -q "Starting Anagnorisis with Gunicorn" "${log_file}"; then
+        echo "ERROR: Expected server to boot with Gunicorn, not Werkzeug." >&2
+        tail -n 40 "${log_file}" >&2
+        return 1
+    fi
+    echo "    OK  200  /socket.io (polling) & 101 (WebSocket upgrade) on Gunicorn gthread"
+
+    # 7. Verify fresh project_config & portable per-user artifacts were created cleanly.
+    for required in \
+        "${cfg_dir}/database/project.db" \
+        "${cfg_dir}/config.yaml" \
+        "${cfg_dir}/users/cleanadmin/memory" \
+        "${cfg_dir}/users/cleanadmin/models" \
+        "${cfg_dir}/users/cleanadmin/modules"; do
+        if [[ ! -e "${required}" ]]; then
+            echo "ERROR: Expected fresh path was not created: ${required}" >&2
             return 1
         fi
     done
-    echo "    OK  Fresh database and default user config created."
+    echo "    OK  Fresh database, config, and portable users/cleanadmin/ directories created."
 
     # 8. Scan container log for unhandled tracebacks or module init failures.
     if grep -qE "Traceback \(most recent call last\):|Error initializing" "${log_file}"; then

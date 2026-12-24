@@ -18,19 +18,212 @@ naming_convention = {
 # Initialize SQLAlchemy to make a reference object for main application and extensions to use
 db = SQLAlchemy(metadata=MetaData(naming_convention=naming_convention))
 
+
+# ---------------------------------------------------------------------------
+# Multi-user authentication, server-side sessions, and permissions
+# ---------------------------------------------------------------------------
+
+class User(db.Model):
+    """Application user account (compatible with Flask-Login's UserMixin contract).
+
+    Usernames are unique, lowercase, filesystem-safe identifiers that also name
+    the user's portable data directory: ``project_config/users/<username>/``.
+    """
+    __tablename__ = 'users'
+
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    display_name = db.Column(db.String(128), nullable=True)
+    password_hash = db.Column(db.String(256), nullable=False)
+    role = db.Column(db.String(16), nullable=False, default='user')  # 'admin' | 'user'
+    is_active_flag = db.Column('is_active', db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    last_login_at = db.Column(db.DateTime, nullable=True)
+
+    # -- Flask-Login interface ------------------------------------------------
+    @property
+    def is_authenticated(self) -> bool:
+        return True
+
+    @property
+    def is_anonymous(self) -> bool:
+        return False
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self.is_active_flag)
+
+    def get_id(self) -> str:
+        return str(self.id)
+
+    # -- Role & capability interface (shared with future GuestPrincipal) ------
+    @property
+    def is_admin(self) -> bool:
+        return self.role == 'admin'
+
+    @property
+    def is_guest(self) -> bool:
+        return False
+
+    @property
+    def is_ephemeral(self) -> bool:
+        return False
+
+    @property
+    def can_manage_users(self) -> bool:
+        return self.is_admin
+
+    @property
+    def can_write_files(self) -> bool:
+        # Non-admin users are strictly read-only on disk.
+        return self.is_admin
+
+    @property
+    def can_edit_meta(self) -> bool:
+        # .meta files hold objective shared metadata editable only by Admin.
+        return self.is_admin
+
+    @property
+    def can_view_task_manager(self) -> bool:
+        return self.is_admin
+
+    @property
+    def can_view_logs(self) -> bool:
+        return self.is_admin
+
+    @property
+    def can_manage_db(self) -> bool:
+        return self.is_admin
+
+    @property
+    def can_train_model(self) -> bool:
+        return self.role in ('admin', 'user')
+
+    @property
+    def can_rate_files(self) -> bool:
+        return True
+
+    def as_public_dict(self) -> dict:
+        return {
+            'id': self.id,
+            'username': self.username,
+            'display_name': self.display_name or self.username,
+            'role': self.role,
+            'is_admin': self.is_admin,
+            'is_active': self.is_active,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'last_login_at': self.last_login_at.isoformat() if self.last_login_at else None,
+        }
+
+
+class UserSession(db.Model):
+    """Server-side session record so logout, password resets, and user disables
+    revoke access immediately across both HTTP and Socket.IO.
+    """
+    __tablename__ = 'user_sessions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    token_hash = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='CASCADE'),
+        nullable=False,
+        index=True,
+    )
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    last_seen_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    user_agent = db.Column(db.String(256), nullable=True)
+
+
+class UserFolderPermission(db.Model):
+    """Per-user granted VFS folder root (Admin grants explicitly; new users start with none)."""
+    __tablename__ = 'user_folder_permissions'
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'root_url', 'module_scope'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='CASCADE'),
+        nullable=False,
+        index=True,
+    )
+    root_url = db.Column(db.String(1024), nullable=False)
+    module_scope = db.Column(db.String(64), nullable=False, default='all')
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class UserModulePermission(db.Model):
+    """Per-user module access override (used to enable extra/external extensions per user)."""
+    __tablename__ = 'user_module_permissions'
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'module_name'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='CASCADE'),
+        nullable=False,
+        index=True,
+    )
+    module_name = db.Column(db.String(64), nullable=False)
+    enabled = db.Column(db.Boolean, nullable=False, default=True)
+
+
+class UserInvite(db.Model):
+    """Single-use, time-limited (default 24h) registration invite created by an Admin.
+
+    Only the SHA-256 digest of the 256-bit random invite key is persisted so a
+    database copy cannot be used to redeem unused invite links.
+    """
+    __tablename__ = 'user_invites'
+
+    id = db.Column(db.Integer, primary_key=True)
+    token_hash = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    role = db.Column(db.String(16), nullable=False, default='user')  # 'user' | 'admin'
+    note = db.Column(db.String(128), nullable=True)  # Optional admin label (e.g. "For Mom")
+    created_by_user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='SET NULL'),
+        nullable=True,
+    )
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    used_at = db.Column(db.DateTime, nullable=True)
+    used_by_user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='SET NULL'),
+        nullable=True,
+    )
+    revoked = db.Column(db.Boolean, nullable=False, default=False)
+
+
 # General purpose table for storing information about files and their respective ratings.
 class FilesLibrary(db.Model):
+  __table_args__ = (
+      db.UniqueConstraint('user_id', 'file_path'),
+  )
   id = db.Column(db.Integer, unique=True, primary_key=True)
+  user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True, server_default='1', default=1)
   hash = db.Column(db.String, nullable=True, default=None) # place for soft hash derived with blake2 from parts of the file. Could be None if we don't need it.
   hash_algorithm = db.Column(db.String, nullable=True, default=None) # blake2 most of the time or None
   file_path = db.Column(db.String, nullable=True, index=True) # Full url path like this: osfs:///mnt/media/Movies/SomeMovie.mp4
-  user_rating = db.Column(db.Float, nullable=True, index=True) # Place for fast lookup that would be synchronized with project_config/memory/ folder
+  user_rating = db.Column(db.Float, nullable=True, index=True) # Place for fast lookup that would be synchronized with project_config/users/<username>/memory/ folder
   user_rating_date = db.Column(db.DateTime, nullable=True) # Necessary for training in the future, to know when the user rated the file
   model_rating = db.Column(db.Float, nullable=True, index=True) # Current prediction of the model for this file, based on the all data available to gather (path, metadata, .meta files, etc.)
   model_hash = db.Column(db.String, nullable=True) # Current prediction model hash to know when to update the score
 
   def as_dict(self):
     return {column.name: getattr(self, column.name) for column in self.__table__.columns}
+
+
+# Sensitive auth tables/columns excluded from CSV export so credentials,
+# live session tokens, and invite keys are never accidentally leaked into a CSV.
+_CSV_EXCLUDED_TABLES = frozenset({'user_sessions', 'user_invites'})
+_CSV_ALWAYS_EXCLUDED_COLUMNS = frozenset({'password_hash', 'token_hash'})
 
 def export_db_to_csv(db_session, excluded_columns=None):
     """
@@ -47,10 +240,13 @@ def export_db_to_csv(db_session, excluded_columns=None):
         escapechar='\\'  
     )
 
+    excluded_set = set(excluded_columns) | _CSV_ALWAYS_EXCLUDED_COLUMNS
     for table_name, table in db.Model.metadata.tables.items():
+        if table_name in _CSV_EXCLUDED_TABLES:
+            continue
         # Get column names from the table
         inspector = inspect(db.engine)
-        column_names = [col.name for col in table.columns if col.name not in excluded_columns ]
+        column_names = [col.name for col in table.columns if col.name not in excluded_set]
 
         # Write header
         csv_writer.writerow([f'{table_name}.{col}' for col in column_names])
@@ -86,7 +282,11 @@ def import_db_from_csv(db_session, csv_data):
             current_table_name = first_cell.split(".", 1)[0]  # e.g. "music_library"
             
             # Collect columns that appear both in DB and CSV
-            # Table object from SQLAlchemy metadata
+            # Table object from SQLAlchemy metadata.
+            # Never allow CSV import to overwrite auth/session/invite tables.
+            if current_table_name in ('users', 'user_sessions', 'user_invites'):
+                table_columns = []
+                continue
             db_table = db.Model.metadata.tables.get(current_table_name)
             if db_table is None:
                 # If table is unknown, skip until next header row
@@ -133,17 +333,32 @@ def import_db_from_csv(db_session, csv_data):
                     row_data[db_col_name] = value
 
             # Attempt to match an existing record by "hash" or "file_path" if present
+            # (scoped to user_id when the table carries per-user rows).
             query_filters = []
             if "hash" in row_data and row_data["hash"]:
                 query_filters.append(db_table.c.hash == row_data["hash"])
             if "file_path" in row_data and row_data["file_path"]:
                 query_filters.append(db_table.c.file_path == row_data["file_path"])
 
+            has_user_id_col = "user_id" in db_table.c
+            user_filter = None
+            if has_user_id_col:
+                row_user_id = row_data.get("user_id")
+                if row_user_id is None:
+                    row_user_id = 1
+                    row_data["user_id"] = 1
+                else:
+                    row_user_id = int(row_user_id)
+                    row_data["user_id"] = row_user_id
+                user_filter = (db_table.c.user_id == row_user_id)
+
             existing_row = None
+            where_clause = None
             if query_filters:
-                existing_row = db_session.query(db_table).filter(
-                    or_(*query_filters)
-                ).first()
+                where_clause = or_(*query_filters)
+                if user_filter is not None:
+                    where_clause = where_clause & user_filter
+                existing_row = db_session.query(db_table).filter(where_clause).first()
 
             if existing_row:
                 # Update existing row via a proper UPDATE statement.
@@ -151,7 +366,7 @@ def import_db_from_csv(db_session, csv_data):
                 # so setattr cannot be used here.)
                 db_session.execute(
                     db_table.update()
-                    .where(or_(*query_filters))
+                    .where(where_clause)
                     .values(**row_data)
                 )
             else:

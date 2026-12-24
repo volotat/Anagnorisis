@@ -103,11 +103,20 @@ services:
 
     # --- Optional Settings ---
     environment:
-      # Uncomment to password-protect the application:
-      # - ANAGNORISIS_USERNAME=your_username
-      # - ANAGNORISIS_PASSWORD=your_password
-      
-      # Uncomment to enable file deletion features (send to trash):
+      # Authentication is now managed via user accounts inside the web UI:
+      # open http://localhost:5001 on first boot to create the initial Admin
+      # account (/setup), then manage additional users and folder access at /admin.
+      #
+      # Optional: persist login sessions across container restarts (generate with:
+      #   python3 -c "import secrets; print(secrets.token_hex(32))" )
+      # - ANAGNORISIS_SECRET_KEY=replace-with-64-hex-chars
+      #
+      # Uncomment when serving behind an HTTPS / TLS 1.3 (post-quantum ML-KEM)
+      # reverse proxy such as Caddy, Nginx, Tailscale, or Cloudflare Tunnel:
+      # - ANAGNORISIS_HTTPS=true
+      # - ANAGNORISIS_PROXY_HOPS=1
+
+      # Uncomment to enable file deletion features (Admin-only, send to trash):
       # - ALLOW_FILE_DELETION=true
 
       # Uncomment for AMD support. RDNA2 (RX 6000 series)

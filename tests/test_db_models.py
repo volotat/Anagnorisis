@@ -95,9 +95,13 @@ class TestExportDbToCsv:
     def test_export_header_format(self, session):
         _insert(session, hash='abc', file_path='a.jpg', user_rating=7.0)
         result = export_db_to_csv(session)
-        headers, _ = _parse_csv(result)
-        # All header cells must be "table_name.column_name"
-        for h in headers:
+        reader = csv.reader(io.StringIO(result), quoting=csv.QUOTE_MINIMAL, escapechar='\\')
+        rows = list(reader)
+        # Find the header row emitted for test_library (other tables like
+        # files_library and users are also registered on the shared db.Model).
+        test_lib_headers = [r for r in rows if r and r[0].startswith('test_library.')]
+        assert len(test_lib_headers) == 1
+        for h in test_lib_headers[0]:
             assert '.' in h, f"Header '{h}' missing table prefix"
             table, col = h.split('.', 1)
             assert table == 'test_library'
@@ -106,8 +110,20 @@ class TestExportDbToCsv:
         _insert(session, hash='h1', file_path='one.jpg', user_rating=8.0)
         _insert(session, hash='h2', file_path='two.jpg', user_rating=5.0)
         result = export_db_to_csv(session)
-        _, data = _parse_csv(result)
-        assert len(data) == 2
+        reader = csv.reader(io.StringIO(result), quoting=csv.QUOTE_MINIMAL, escapechar='\\')
+        rows = list(reader)
+        # Collect only the data rows belonging to the test_library section.
+        in_test_lib = False
+        test_lib_data = []
+        for row in rows:
+            if row and '.' in row[0] and row[0].endswith('.id'):
+                in_test_lib = row[0].startswith('test_library.')
+                continue
+            if in_test_lib and row:
+                test_lib_data.append(row)
+        assert len(test_lib_data) == 2
+        exported_hashes = {r[1] for r in test_lib_data}
+        assert exported_hashes == {'h1', 'h2'}
 
     def test_excluded_columns_absent(self, session):
         _insert(session, hash='hx', file_path='x.jpg', embedding=b'\x00\x01')

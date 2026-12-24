@@ -5,10 +5,13 @@ from flask_socketio import SocketIO
 from .config_manager import ConfigManager
 from .database_manager import DatabaseManager
 from .security_manager import SecurityManager
+from .auth_routes import register_auth_routes
+from .admin_routes import register_admin_routes
 from .route_manager import RouteManager
 from .extension_manager import ExtensionManager
 from .watchdog_manager import WatchdogManager
 from .event_manager import EventManager
+from src.user_manager import has_any_users
 
 def create_app(root_folder):
     """
@@ -60,6 +63,8 @@ def create_app(root_folder):
     DatabaseManager.init_app(app)
     ExtensionManager.init_models(app) # Must happen before db creation!
     DatabaseManager.create_and_migrate(app)
+    register_auth_routes(app)
+    register_admin_routes(app)
     RouteManager.init_app(app)
     ExtensionManager.init_socket_events(app, socketio)
     WatchdogManager.init_watchdog(app, socketio)
@@ -77,11 +82,17 @@ def create_app(root_folder):
         models_folder=cfg.main.embedding_models_path,
         personal_models_path=cfg.main.personal_models_path,
         task_manager=app.task_manager,
+        app=app,
     )
     # One-time migration: convert any DB-only ratings into memory files.
-    app.task_manager.submit(
-        'Migrate DB ratings to memory', app.memory_system.migrate_db_ratings_to_memory
-    )
+    # On an existing instance upgrading to multi-user (no users yet), defer
+    # this until first-user /setup completes and adopts legacy memory/models
+    # into project_config/users/<admin_username>/ (adopt_legacy_data submits it).
+    with app.app_context():
+        if has_any_users():
+            app.task_manager.submit(
+                'Migrate DB ratings to memory', app.memory_system.migrate_db_ratings_to_memory
+            )
 
     # 5. Metadata indexer — the two universal background passes that fill the
     #    description and metadata-embedding caches for every file on every

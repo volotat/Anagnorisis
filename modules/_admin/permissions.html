@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section">
+  <div class="container" style="max-width: 960px;">
+    <nav class="breadcrumb is-small" aria-label="breadcrumbs">
+      <ul>
+        <li><a href="{{ url_for('admin_panel') }}">User Management</a></li>
+        <li class="is-active"><a aria-current="page">{{ target.username }}</a></li>
+      </ul>
+    </nav>
+
+    <h1 class="title is-4">
+      Access Permissions for <code>{{ target.username }}</code>
+      <span class="is-size-6 has-text-grey">({{ target.display_name or target.username }})</span>
+    </h1>
+
+    {% if error %}
+    <div class="notification is-danger is-light">{{ error }}</div>
+    {% endif %}
+    {% if success %}
+    <div class="notification is-success is-light">{{ success }}</div>
+    {% endif %}
+
+    <form method="post" action="{{ url_for('admin_user_permissions', user_id=target.id) }}" id="permissions-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+      <!-- Folder Access Picker -->
+      <div class="box">
+        <h2 class="title is-5 mb-2">Allowed Folders</h2>
+        <p class="is-size-7 has-text-grey mb-4">
+          Check the exact folders this user may browse and search. Users start with
+          nothing granted and can never access anything outside these folders.
+        </p>
+
+        <div id="selected-folders-summary" class="mb-4">
+          <strong class="is-size-7">Currently selected:</strong>
+          <div id="selected-tags" class="tags mt-2"></div>
+        </div>
+
+        <div id="folder-tree-container" class="content is-small">
+          {% for root in top_roots %}
+          <div class="folder-node mb-2" data-url="{{ root.url }}">
+            <div class="is-flex is-align-items-center" style="gap: 0.4rem;">
+              <button type="button" class="button is-white is-small js-expand-btn" data-url="{{ root.url }}" title="Expand subfolders">
+                <span class="icon is-small"><i class="fas fa-chevron-right"></i></span>
+              </button>
+              <label class="checkbox">
+                <input type="checkbox" class="js-folder-checkbox" name="folder_roots"
+                       value="{{ root.url }}"
+                       {% if root.url in granted_folders %}checked{% endif %}>
+                <strong>{{ root.label }}</strong>
+              </label>
+            </div>
+            <div class="folder-children pl-5 mt-1" style="display:none;"></div>
+          </div>
+          {% endfor %}
+        </div>
+
+        <!-- Preserve already-granted nested folders whose parent hasn't been expanded yet -->
+        <div id="unexpanded-granted-inputs"></div>
+      </div>
+
+      <!-- Module Visibility -->
+      <div class="box">
+        <h2 class="title is-5 mb-2">Modules</h2>
+        <p class="is-size-7 has-text-grey mb-3">
+          Core modules are enabled by default; extra extensions (like YouTube or WebSearch)
+          must be enabled explicitly.
+        </p>
+
+        <div class="columns">
+          <div class="column">
+            <p class="has-text-weight-semibold is-size-7 mb-2">Core Modules</p>
+            {% for mod in core_modules %}
+            <div class="field">
+              <label class="checkbox">
+                <input type="checkbox" name="mod_{{ mod }}" value="1"
+                       {% if mod_perms.get(mod, True) %}checked{% endif %}>
+                {{ mod|module_title }}
+              </label>
+            </div>
+            {% endfor %}
+          </div>
+
+          {% if extra_modules %}
+          <div class="column">
+            <p class="has-text-weight-semibold is-size-7 mb-2">Extensions</p>
+            {% for ext in extra_modules %}
+            <div class="field">
+              <label class="checkbox">
+                <input type="checkbox" name="mod_{{ ext.name }}" value="1"
+                       {% if not ext.supported %}disabled{% endif %}
+                       {% if ext.supported and mod_perms.get(ext.name, False) %}checked{% endif %}>
+                {{ ext.name|module_title }}
+                {% if not ext.supported %}
+                <span class="tag is-light is-small">Admin-only</span>
+                {% endif %}
+              </label>
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="buttons">
+        <button class="button is-primary" type="submit">
+          <span class="icon"><i class="fas fa-save"></i></span>
+          <span>Save Permissions</span>
+        </button>
+        <a class="button is-light" href="{{ url_for('admin_panel') }}">Back to Users</a>
+      </div>
+    </form>
+  </div>
+</section>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  const grantedSet = new Set({{ granted_folders | tojson }});
+  const tagsEl = document.getElementById('selected-tags');
+  const hiddenContainer = document.getElementById('unexpanded-granted-inputs');
+
+  function syncSelectionUI() {
+    // Sync checkboxes currently rendered in the DOM
+    const renderedUrls = new Set();
+    document.querySelectorAll('.js-folder-checkbox').forEach(cb => {
+      renderedUrls.add(cb.value);
+      cb.checked = grantedSet.has(cb.value);
+    });
+
+    // Any granted subfolder not yet expanded in the DOM stays submitted via hidden inputs
+    hiddenContainer.innerHTML = '';
+    tagsEl.innerHTML = '';
+    if (grantedSet.size === 0) {
+      const emptyTag = document.createElement('span');
+      emptyTag.className = 'tag is-light';
+      emptyTag.textContent = 'None (user sees no folders)';
+      tagsEl.appendChild(emptyTag);
+      return;
+    }
+
+    Array.from(grantedSet).sort().forEach(url => {
+      if (!renderedUrls.has(url)) {
+        const hidden = document.createElement('input');
+        hidden.type = 'hidden';
+        hidden.name = 'folder_roots';
+        hidden.value = url;
+        hiddenContainer.appendChild(hidden);
+      }
+      const tag = document.createElement('span');
+      tag.className = 'tag is-info is-light';
+      tag.textContent = url.replace(/^osfs:\/\//, '');
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'delete is-small';
+      del.addEventListener('click', () => {
+        grantedSet.delete(url);
+        syncSelectionUI();
+      });
+      tag.appendChild(del);
+      tagsEl.appendChild(tag);
+    });
+  }
+
+  function wireNode(container) {
+    container.querySelectorAll('.js-folder-checkbox').forEach(cb => {
+      if (cb.dataset.wired) return;
+      cb.dataset.wired = '1';
+      cb.addEventListener('change', () => {
+        if (cb.checked) grantedSet.add(cb.value);
+        else grantedSet.delete(cb.value);
+        syncSelectionUI();
+      });
+    });
+
+    container.querySelectorAll('.js-expand-btn').forEach(btn => {
+      if (btn.dataset.wired) return;
+      btn.dataset.wired = '1';
+      btn.addEventListener('click', async () => {
+        const node = btn.closest('.folder-node');
+        const childrenEl = node.querySelector(':scope > .folder-children');
+        const icon = btn.querySelector('i');
+
+        if (childrenEl.dataset.loaded === '1') {
+          const open = childrenEl.style.display !== 'none';
+          childrenEl.style.display = open ? 'none' : 'block';
+          icon.className = open ? 'fas fa-chevron-right' : 'fas fa-chevron-down';
+          return;
+        }
+
+        icon.className = 'fas fa-spinner fa-spin';
+        try {
+          const resp = await fetch('/admin/api/browse-folders?root=' + encodeURIComponent(btn.dataset.url));
+          const payload = await resp.json();
+          childrenEl.innerHTML = '';
+          const folders = payload.folders || [];
+          if (folders.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'has-text-grey is-size-7 mb-1';
+            p.textContent = '(no subfolders)';
+            childrenEl.appendChild(p);
+          } else {
+            folders.forEach(f => {
+              const row = document.createElement('div');
+              row.className = 'folder-node mb-1';
+              row.dataset.url = f.url;
+
+              const flex = document.createElement('div');
+              flex.className = 'is-flex is-align-items-center';
+              flex.style.gap = '0.4rem';
+
+              const exp = document.createElement('button');
+              exp.type = 'button';
+              exp.className = 'button is-white is-small js-expand-btn';
+              exp.dataset.url = f.url;
+              exp.innerHTML = '<span class="icon is-small"><i class="fas fa-chevron-right"></i></span>';
+
+              const lbl = document.createElement('label');
+              lbl.className = 'checkbox';
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.className = 'js-folder-checkbox';
+              cb.name = 'folder_roots';
+              cb.value = f.url;
+              cb.checked = grantedSet.has(f.url);
+              lbl.appendChild(cb);
+              lbl.appendChild(document.createTextNode(' ' + f.name));
+
+              flex.appendChild(exp);
+              flex.appendChild(lbl);
+
+              const nested = document.createElement('div');
+              nested.className = 'folder-children pl-5 mt-1';
+              nested.style.display = 'none';
+
+              row.appendChild(flex);
+              row.appendChild(nested);
+              childrenEl.appendChild(row);
+            });
+          }
+          childrenEl.dataset.loaded = '1';
+          childrenEl.style.display = 'block';
+          icon.className = 'fas fa-chevron-down';
+          wireNode(childrenEl);
+          syncSelectionUI();
+        } catch (err) {
+          icon.className = 'fas fa-exclamation-triangle';
+        }
+      });
+    });
+  }
+
+  wireNode(document.getElementById('folder-tree-container'));
+  syncSelectionUI();
+});
+</script>
+{% endblock %}

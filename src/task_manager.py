@@ -210,40 +210,61 @@ class TaskManager:
 
     def _register_socket_events(self) -> None:
         sio = self.socketio
+        from src.user_context import get_current_user
+
+        def _is_admin_caller() -> bool:
+            user = get_current_user()
+            return user is not None and getattr(user, 'can_view_task_manager', False)
 
         @sio.on("task_manager_get_state")
         def _on_get_state(data=None):
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
             return self.get_state()
 
         @sio.on("task_manager_cancel")
         def _on_cancel(data):
-            self._cancel_task(data.get("task_id", ""))
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            self._cancel_task((data or {}).get("task_id", ""))
 
         @sio.on("task_manager_pause")
         def _on_pause(data):
-            self._pause_task(data.get("task_id", ""))
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            self._pause_task((data or {}).get("task_id", ""))
 
         @sio.on("task_manager_resume")
         def _on_resume(data):
-            self._resume_task(data.get("task_id", ""))
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            self._resume_task((data or {}).get("task_id", ""))
 
         @sio.on("task_manager_remove")
         def _on_remove(data):
-            self._remove_queued(data.get("task_id", ""))
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            self._remove_queued((data or {}).get("task_id", ""))
 
         @sio.on("task_manager_submit_test")
         def _on_submit_test(data):
-            self._submit_test_task(data)
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            self._submit_test_task(data or {})
 
         @sio.on("task_manager_pause_scheduler")
         def _on_pause_scheduler(data):
-            handle = self._find_scheduler(data.get("scheduler_id", ""))
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            handle = self._find_scheduler((data or {}).get("scheduler_id", ""))
             if handle:
                 handle.pause()
 
         @sio.on("task_manager_resume_scheduler")
         def _on_resume_scheduler(data):
-            handle = self._find_scheduler(data.get("scheduler_id", ""))
+            if not _is_admin_caller():
+                return {"error": "Forbidden"}
+            handle = self._find_scheduler((data or {}).get("scheduler_id", ""))
             if handle:
                 handle.resume()
 
@@ -356,7 +377,8 @@ class TaskManager:
     # ------------------------------------------------------------------
 
     def _broadcast(self) -> None:
-        self.socketio.emit("task_manager_update", self.get_state())
+        # Global Task Manager state is Admin-only
+        self.socketio.emit("task_manager_update", self.get_state(), room="admins")
 
     # ------------------------------------------------------------------
     # Built-in test / toy tasks

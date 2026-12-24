@@ -1,0 +1,292 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section">
+  <div class="container">
+    <h1 class="title is-4">
+      <span class="icon"><i class="fas fa-users-cog"></i></span>
+      <span>User Management</span>
+    </h1>
+
+    {% if error %}
+    <div class="notification is-danger is-light">{{ error }}</div>
+    {% endif %}
+    {% if success %}
+    <div class="notification is-success is-light">{{ success }}</div>
+    {% endif %}
+
+    {% if created_invite %}
+    <div class="notification is-info is-light">
+      <p class="has-text-weight-semibold mb-2">
+        <span class="icon"><i class="fas fa-link"></i></span>
+        Invite link created{% if created_invite.note %} ({{ created_invite.note }}){% endif %} —
+        {{ 'Admin' if created_invite.role == 'admin' else 'User' }}
+      </p>
+      <div class="field has-addons mb-2">
+        <div class="control is-expanded">
+          <input class="input is-small is-family-monospace" id="created-invite-url" type="text"
+                 value="{{ created_invite.url }}" readonly onclick="this.select()">
+        </div>
+        <div class="control">
+          <button class="button is-info is-small" type="button" id="copy-invite-btn">
+            <span class="icon is-small"><i class="fas fa-copy"></i></span>
+            <span>Copy Link</span>
+          </button>
+        </div>
+      </div>
+      <p class="is-size-7">
+        Valid for <strong>{{ invite_ttl_hours }} hours</strong> (until {{ created_invite.expires_at }}) &middot;
+        Single-use &middot; Copy and share it now — for security, the key is only shown once.
+      </p>
+    </div>
+    {% endif %}
+
+    <div class="columns">
+      <!-- Users Table -->
+      <div class="column is-8">
+        <div class="box">
+          <h2 class="title is-5">Accounts</h2>
+          <div class="table-container">
+            <table class="table is-fullwidth is-hoverable is-striped">
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Folders</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for row in user_rows %}
+                {% set u = row.user %}
+                <tr>
+                  <td>
+                    <strong>{{ u.display_name or u.username }}</strong><br>
+                    <span class="is-size-7 has-text-grey"><code>{{ u.username }}</code></span>
+                  </td>
+                  <td>
+                    <span class="tag {% if u.is_admin %}is-warning{% else %}is-info is-light{% endif %}">
+                      {{ 'Admin' if u.is_admin else 'User' }}
+                    </span>
+                  </td>
+                  <td>
+                    {% if u.is_active %}
+                    <span class="tag is-success is-light">Active</span>
+                    {% else %}
+                    <span class="tag is-danger is-light">Disabled</span>
+                    {% endif %}
+                  </td>
+                  <td>
+                    {% if u.is_admin %}
+                    <span class="is-size-7 has-text-grey">All folders</span>
+                    {% else %}
+                    <span class="tag is-light">{{ row.folder_count }} granted</span>
+                    {% endif %}
+                  </td>
+                  <td>
+                    <div class="buttons are-small">
+                      {% if not u.is_admin %}
+                      <a class="button is-link is-light" href="{{ url_for('admin_user_permissions', user_id=u.id) }}">
+                        <span class="icon is-small"><i class="fas fa-folder-open"></i></span>
+                        <span>Folders &amp; Access</span>
+                      </a>
+                      {% endif %}
+
+                      <form method="post" action="{{ url_for('admin_toggle_active', user_id=u.id) }}" style="display:inline;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button class="button is-light" type="submit" title="{{ 'Disable' if u.is_active else 'Enable' }}">
+                          {{ 'Disable' if u.is_active else 'Enable' }}
+                        </button>
+                      </form>
+
+                      <form method="post" action="{{ url_for('admin_force_logout', user_id=u.id) }}" style="display:inline;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button class="button is-light" type="submit" title="Sign out all active sessions">
+                          Sign Out
+                        </button>
+                      </form>
+
+                      <button class="button is-warning is-light js-open-reset" type="button"
+                              data-user-id="{{ u.id }}" data-username="{{ u.username }}">
+                        Reset PW
+                      </button>
+
+                      {% if current_user and current_user.id != u.id %}
+                      <form method="post" action="{{ url_for('admin_delete_user', user_id=u.id) }}" style="display:inline;"
+                            onsubmit="return confirm('Delete user {{ u.username }}? Their personal folder on disk will be kept.');">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button class="button is-danger is-light" type="submit" title="Delete account">
+                          <span class="icon is-small"><i class="fas fa-trash"></i></span>
+                        </button>
+                      </form>
+                      {% endif %}
+                    </div>
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pending Invites Table -->
+        <div class="box">
+          <h2 class="title is-5">Pending Invites</h2>
+          {% if invite_rows %}
+          <div class="table-container">
+            <table class="table is-fullwidth is-hoverable is-striped is-size-7">
+              <thead>
+                <tr>
+                  <th>Label</th>
+                  <th>Role</th>
+                  <th>Expires In</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for row in invite_rows %}
+                {% set inv = row.invite %}
+                <tr>
+                  <td>{{ inv.note or '—' }}</td>
+                  <td>
+                    <span class="tag is-small {% if inv.role == 'admin' %}is-warning{% else %}is-info is-light{% endif %}">
+                      {{ 'Admin' if inv.role == 'admin' else 'User' }}
+                    </span>
+                  </td>
+                  <td>{{ row.expires_in }}</td>
+                  <td>
+                    <form method="post" action="{{ url_for('admin_revoke_invite', invite_id=inv.id) }}" style="display:inline;">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <button class="button is-danger is-light is-small" type="submit">Revoke</button>
+                    </form>
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% else %}
+          <p class="is-size-7 has-text-grey">No active invite links. Generate one on the right to invite someone.</p>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Create Invite Card -->
+      <div class="column is-4">
+        <div class="box">
+          <h2 class="title is-5">Invite New User</h2>
+          <p class="is-size-7 has-text-grey mb-3">
+            Generate a single-use invite link valid for <strong>{{ invite_ttl_hours }} hours</strong>.
+            The invited person sets their own username and password. New regular users are
+            read-only on files and start with <strong>no folder access</strong> until you grant folders explicitly.
+          </p>
+          <form method="post" action="{{ url_for('admin_create_invite') }}" autocomplete="off">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <div class="field">
+              <label class="label is-small" for="invite_note">Note / Label (optional)</label>
+              <div class="control">
+                <input class="input is-small" id="invite_note" name="note" type="text"
+                       maxlength="128" placeholder="e.g. For Mom">
+              </div>
+              <p class="help">Only shown to admins in Pending Invites so you know who each link is for.</p>
+            </div>
+
+            <div class="field">
+              <label class="label is-small" for="invite_role">Role</label>
+              <div class="control">
+                <div class="select is-small is-fullwidth">
+                  <select id="invite_role" name="role">
+                    <option value="user" selected>User (Read-only on files)</option>
+                    <option value="admin">Admin (Full access)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <button class="button is-primary is-small is-fullwidth mt-3" type="submit">
+              <span class="icon is-small"><i class="fas fa-envelope-open-text"></i></span>
+              <span>Generate {{ invite_ttl_hours }}h Invite Link</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Reset Password Modal -->
+<div id="reset-pw-modal" class="modal">
+  <div class="modal-background js-close-reset"></div>
+  <div class="modal-card" style="max-width: 440px;">
+    <header class="modal-card-head">
+      <p class="modal-card-title is-size-5">Reset Password: <span id="reset-pw-username"></span></p>
+      <button class="delete js-close-reset" aria-label="close"></button>
+    </header>
+    <form id="reset-pw-form" method="post" action="">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <section class="modal-card-body">
+        <div class="field">
+          <label class="label is-small" for="reset_new_password">New Password</label>
+          <div class="control">
+            <input class="input" id="reset_new_password" name="new_password" type="password"
+                   minlength="8" required placeholder="At least 8 characters">
+          </div>
+        </div>
+      </section>
+      <footer class="modal-card-foot">
+        <button class="button is-warning is-small" type="submit">Reset Password</button>
+        <button class="button is-small js-close-reset" type="button">Cancel</button>
+      </footer>
+    </form>
+  </div>
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  const modal = document.getElementById('reset-pw-modal');
+  const form = document.getElementById('reset-pw-form');
+  const unameSpan = document.getElementById('reset-pw-username');
+  const pwInput = document.getElementById('reset_new_password');
+
+  document.querySelectorAll('.js-open-reset').forEach(btn => {
+    btn.addEventListener('click', () => {
+      unameSpan.textContent = btn.dataset.username;
+      form.action = '/admin/users/' + encodeURIComponent(btn.dataset.userId) + '/reset-password';
+      pwInput.value = '';
+      modal.classList.add('is-active');
+      pwInput.focus();
+    });
+  });
+  document.querySelectorAll('.js-close-reset').forEach(el => {
+    el.addEventListener('click', () => modal.classList.remove('is-active'));
+  });
+
+  // One-click copy for newly generated invite link
+  const copyBtn = document.getElementById('copy-invite-btn');
+  const inviteInput = document.getElementById('created-invite-url');
+  if (copyBtn && inviteInput) {
+    copyBtn.addEventListener('click', () => {
+      const text = inviteInput.value;
+      const markCopied = () => {
+        copyBtn.innerHTML = '<span class="icon is-small"><i class="fas fa-check"></i></span><span>Copied!</span>';
+        setTimeout(() => {
+          copyBtn.innerHTML = '<span class="icon is-small"><i class="fas fa-copy"></i></span><span>Copy Link</span>';
+        }, 2000);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(markCopied).catch(() => {
+          inviteInput.select();
+          document.execCommand('copy');
+          markCopied();
+        });
+      } else {
+        inviteInput.select();
+        document.execCommand('copy');
+        markCopied();
+      }
+    });
+  }
+});
+</script>
+{% endblock %}

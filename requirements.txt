@@ -1,5 +1,6 @@
 Flask
 flask-socketio
+gunicorn
 flask-migrate
 flask-sqlalchemy
 markdown
@@ -31,7 +32,10 @@ pandas
 sentencepiece
 einops 
 sentence-transformers
-Flask-HTTPAuth
+Flask-Login
+argon2-cffi
+Flask-WTF
+Flask-Limiter
 protobuf
 moviepy==1.0.3
 watchdog

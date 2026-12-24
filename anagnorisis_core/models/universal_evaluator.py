@@ -378,11 +378,38 @@ class UniversalEvaluator:
 
     # ── public interface ─────────────────────────────────────────────────────
 
+    @staticmethod
+    def get_model_hash_for_path(model_path: str):
+        """Return MD5 hash of *model_path* without starting the GPU worker, or None if missing."""
+        if not model_path or not os.path.isfile(model_path):
+            return None
+        import hashlib
+        h = hashlib.md5()
+        with open(model_path, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                h.update(chunk)
+        return h.hexdigest()
+
     def load(self, model_path: str):
         """Load model weights from *model_path* and mirror ``.hash``."""
         self._last_loaded_path = model_path
         result = self._execute('load', model_path)
         self.hash = result.get('hash')
+
+    def load_if_exists(self, model_path: str):
+        """Load *model_path* only if it already exists on disk (never creates random weights).
+
+        Skips reloading when the exact same checkpoint (same path and MD5 hash)
+        is already resident in the worker. Returns the checkpoint MD5 hash, or
+        None if *model_path* does not exist yet.
+        """
+        disk_hash = self.get_model_hash_for_path(model_path)
+        if disk_hash is None:
+            return None
+        if self._last_loaded_path == model_path and self.hash == disk_hash:
+            return disk_hash
+        self.load(model_path)
+        return self.hash
 
     def save(self, model_path: str):
         """Persist current model weights to *model_path*."""
