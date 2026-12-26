@@ -35,35 +35,20 @@ RUN case "$GPU_BACKEND" in \
 COPY requirements.txt /tmp/
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
-# Copy and install module-specific requirements
-# Change MODULE_REQS_CACHE_BUST value to force reinstall: --build-arg MODULE_REQS_CACHE_BUST=$(date +%s)
-ARG MODULE_REQS_CACHE_BUST=1
-COPY modules/ /tmp/module_reqs/
-RUN find /tmp/module_reqs/ -name 'requirements.txt' -exec pip install --no-cache-dir -r {} \; || true
+# ── Stage 2: module-reqs ─────────────────────────────────────────────────────
+# Extract ONLY modules/*/requirements.txt into /reqs/ so BuildKit's content
+# cache keeps the heavy /venv layer and pip install 100% cached whenever regular
+# .py/.html/.js files under modules/ change. Adding or updating an external
+# module's requirements.txt automatically invalidates only the small module pip
+# step in the runtime stage below.
+FROM python:3.10-slim-bookworm AS module-reqs
+COPY modules/ /tmp/modules/
+RUN mkdir -p /reqs \
+ && find /tmp/modules -maxdepth 2 -name 'requirements.txt' -exec sh -c \
+      'for f; do d=$(basename "$(dirname "$f")"); cp "$f" "/reqs/${d}_requirements.txt"; done' _ {} + \
+ && rm -rf /tmp/modules
 
-# The engine is a pip package like any other dependency, installed here rather
-# than found by accident on sys.path.
-#
-# Installed editable, and from /app specifically: the repository is bind-mounted
-# there at runtime, so the path pip records resolves to the working tree and the
-# `anagnorisis` / `anag` commands, `pip show` and imports all behave normally
-# while still running the code you are editing. Only pyproject.toml is read at
-# build time, so this copy is not what ends up being imported.
-#
-# --no-deps is load-bearing. The package declares plain `torch`, which now
-# resolves to a CUDA 13 build on PyPI and would replace the cu124 wheels
-# installed above. Dependencies are this image's job; the package only
-# contributes its own code.
-COPY anagnorisis_core/ /app/anagnorisis_core/
-RUN pip install --no-cache-dir --no-deps -e /app/anagnorisis_core
-#
-# The no-Flask boundary is enforced by anagnorisis_core/tests/test_core_boundary.py,
-# which fails if anything under the package imports `src.`, Flask or SQLAlchemy.
-# It used to be backed by an annotator image that installed the package with no
-# Flask present; the data server runs the command line directly now, so the test
-# is the whole of it.
-
-# ── Stage 2: runtime ─────────────────────────────────────────────────────────
+# ── Stage 3: runtime ─────────────────────────────────────────────────────────
 # Clean slim image — only runtime system libs + the pre-built /venv from above.
 FROM python:3.10-slim-bookworm
 
@@ -91,6 +76,14 @@ COPY --from=builder /venv /venv
 ENV VENV_PATH=/venv
 ENV PATH="/venv/bin:$PATH"
 
+# Install module-specific requirements (only re-runs if a module's
+# requirements.txt actually changed; Change MODULE_REQS_CACHE_BUST to force
+# reinstall: --build-arg MODULE_REQS_CACHE_BUST=$(date +%s)).
+ARG MODULE_REQS_CACHE_BUST=1
+COPY --from=module-reqs /reqs/ /tmp/module_reqs/
+RUN find /tmp/module_reqs/ -name '*_requirements.txt' -exec pip install --no-cache-dir -r {} \; || true \
+ && rm -rf /tmp/module_reqs
+
 # Create a non-root user for running the application (default UID/GID 1000
 # matches typical Linux host ownership for mounted media/config volumes).
 ARG APP_UID=1000
@@ -109,6 +102,19 @@ COPY modules/ ./modules/
 COPY static/ ./static/
 COPY wiki/ ./wiki/
 COPY anagnorisis_core/ ./anagnorisis_core/
+
+# The engine is a pip package like any other dependency, installed here rather
+# than found by accident on sys.path.
+#
+# Installed editable from /app/anagnorisis_core (with --no-deps and
+# --no-build-isolation so it stays 100% offline and never overwrites the cu124
+# torch wheels installed in builder). Because setuptools is already in /venv,
+# this takes ~1 second and leaves the 6+ GB /venv layer above completely cached
+# whenever anagnorisis_core code changes.
+#
+# The no-Flask boundary is enforced by anagnorisis_core/tests/test_core_boundary.py,
+# which fails if anything under the package imports `src.`, Flask or SQLAlchemy.
+RUN pip install --no-cache-dir --no-deps --no-build-isolation -e /app/anagnorisis_core
 
 # Runtime writable mount points owned by the non-root user
 RUN mkdir -p /app/logs /app/models /mnt/project_config /mnt/media \

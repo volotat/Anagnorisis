@@ -1,7 +1,7 @@
 import os
 import markdown
 from pathlib import Path
-from flask import render_template, send_from_directory, abort, send_file, request
+from flask import render_template, send_from_directory, abort, send_file, request, jsonify
 from markdown.extensions.codehilite import CodeHiliteExtension
 from pymdownx.arithmatex import ArithmatexExtension
 from .extension_manager import ExtensionManager
@@ -100,6 +100,73 @@ class RouteManager:
                 can_view_task_manager=bool(user and getattr(user, 'can_view_task_manager', False)),
                 can_view_logs=bool(user and getattr(user, 'can_view_logs', False)),
             )
+
+        # ---- LOOPBACK-ONLY OPERATIONAL STATUS (HEALTH + IDLE CHECK) ----
+        # Important task name prefixes that should finish before an automated
+        # update restarts the container (even if still queued behind another task).
+        IMPORTANT_TASK_KEYWORDS = (
+            'train:', 'migrate', 'copy ratings', 'import', 'crawl', 'recrawl', 'add ', 'restore',
+        )
+
+        @app.route('/internal/status', methods=['GET'])
+        def internal_status():
+            """Loopback-only JSON health & idle probe for scripts/auto_update.sh.
+
+            Strictly restricted to direct localhost connections (never reachable
+            from LAN or through a reverse proxy) and exposes no user data, file
+            paths, or credentials.
+            """
+            peer = request.environ.get('REMOTE_ADDR', '')
+            if peer not in ('127.0.0.1', '::1') or any(
+                h in request.headers for h in ('X-Forwarded-For', 'X-Real-IP', 'Forwarded')
+            ):
+                abort(403)
+
+            ready = bool(getattr(app, 'extensions_initialized', False))
+            busy_reasons = []
+            active_task_name = None
+            queued_important = []
+            queued_count = 0
+
+            task_manager = getattr(app, 'task_manager', None)
+            if task_manager is not None:
+                try:
+                    tm_state = task_manager.get_state() or {}
+                except Exception:
+                    tm_state = {}
+                active = tm_state.get('active')
+                if active:
+                    active_task_name = active.get('name') or 'background task'
+                    busy_reasons.append(f"active_task: {active_task_name}")
+                queued = tm_state.get('queued') or []
+                queued_count = len(queued)
+                for q in queued:
+                    qname = (q.get('name') or '') if isinstance(q, dict) else ''
+                    if any(kw in qname.lower() for kw in IMPORTANT_TASK_KEYWORDS):
+                        queued_important.append(qname)
+                if queued_important:
+                    busy_reasons.append(f"queued_important_tasks: {', '.join(queued_important)}")
+
+            # Check for active FFmpeg HLS video streams so updates do not cut off playback
+            active_streams = 0
+            videos_mod = getattr(app, 'registered_modules', {}).get('videos')
+            if videos_mod is not None:
+                transcodings = getattr(videos_mod, 'active_transcodings', None)
+                if isinstance(transcodings, dict):
+                    active_streams = len(transcodings)
+            if active_streams > 0:
+                busy_reasons.append(f"active_video_streams: {active_streams}")
+
+            return jsonify({
+                'ok': True,
+                'ready': ready,
+                'busy': bool(busy_reasons),
+                'busy_reasons': busy_reasons,
+                'active_task': active_task_name,
+                'queued_important_tasks': queued_important,
+                'queued_count': queued_count,
+                'active_video_streams': active_streams,
+            })
 
         # ---- WIKI PAGE FUNCTIONALITY ----
         @app.route('/')

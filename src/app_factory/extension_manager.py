@@ -78,6 +78,8 @@ class ExtensionManager:
         app.extension_names = list(extension_names)
         if not hasattr(app, 'multi_user_modules'):
             app.multi_user_modules = set()
+        app.extensions_initialized = False
+        app.registered_modules = {}
         MODULE_STATUS = {name: False for name in extension_names}
 
         # Filter valid extensions first
@@ -108,6 +110,7 @@ class ExtensionManager:
             time.sleep(1)
             for extension_name in valid_extensions:
                 cls._background_init_extension(app, socketio, app.cfg, app.root_folder, extension_name, MODULE_STATUS)
+            app.extensions_initialized = True
             print("All extensions initialized.")
 
         # 3. Start the SINGLE background task
@@ -155,7 +158,9 @@ class ExtensionManager:
                 with ExtensionManager._allow_route_modifications(app):
                     # NEW ARCHITECTURE: Look for the clean factory hook
                     if hasattr(module, 'register_module') and callable(module.register_module):
-                        module.register_module(app, socketio, cfg, data_folder)
+                        instance = module.register_module(app, socketio, cfg, data_folder)
+                        if instance is not None:
+                            app.registered_modules[ext_name] = instance
                     
                     # OLD ARCHITECTURE: Fallback for legacy modules
                     elif hasattr(module, 'init_socket_events') and callable(module.init_socket_events):

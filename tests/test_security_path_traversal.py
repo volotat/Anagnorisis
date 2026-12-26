@@ -840,6 +840,60 @@ class TestRouteAndFileHardening:
         assert hasattr(simple_websocket, "Server")
         assert callable(app_entry.create_wsgi_app)
 
+    def test_internal_status_is_strictly_loopback_and_reports_busy_state(self, monkeypatch, tmp_path):
+        """Verify /internal/status is reachable only from direct localhost (never LAN/proxy)
+        and accurately reflects active tasks, important queued tasks, and video streams.
+        """
+        from types import SimpleNamespace
+        app, _, _, _, _ = self._build_app_with_routes(monkeypatch, tmp_path)
+
+        class _FakeTaskManager:
+            def __init__(self, state):
+                self._state = state
+            def get_state(self):
+                return self._state
+
+        app.extensions_initialized = True
+        app.task_manager = _FakeTaskManager({"active": None, "queued": []})
+        app.registered_modules = {"videos": SimpleNamespace(active_transcodings={})}
+
+        with app.test_client() as client:
+            # 1. Direct localhost works without authentication and reports idle
+            r_ok = client.get("/internal/status", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+            assert r_ok.status_code == 200
+            data = r_ok.get_json()
+            assert data["ok"] is True
+            assert data["ready"] is True
+            assert data["busy"] is False
+            assert data["active_video_streams"] == 0
+
+            # 2. Remote LAN peer is blocked with 403
+            r_lan = client.get("/internal/status", environ_base={"REMOTE_ADDR": "192.168.1.50"})
+            assert r_lan.status_code == 403
+
+            # 3. Reverse-proxied request is blocked even if socket peer is 127.0.0.1
+            for hdr in ("X-Forwarded-For", "X-Real-IP", "Forwarded"):
+                r_proxy = client.get(
+                    "/internal/status",
+                    environ_base={"REMOTE_ADDR": "127.0.0.1"},
+                    headers={hdr: "192.168.1.99"},
+                )
+                assert r_proxy.status_code == 403, f"Header {hdr} should block /internal/status"
+
+            # 4. Active training task or active HLS video stream marks instance busy
+            app.task_manager = _FakeTaskManager({
+                "active": {"name": "Train: universal evaluator (alex)"},
+                "queued": [{"name": "Crawl: https://example.com"}],
+            })
+            app.registered_modules["videos"].active_transcodings = {"stream-1": {"path": "x.mp4"}}
+            r_busy = client.get("/internal/status", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+            assert r_busy.status_code == 200
+            busy_data = r_busy.get_json()
+            assert busy_data["busy"] is True
+            assert busy_data["active_task"] == "Train: universal evaluator (alex)"
+            assert busy_data["queued_important_tasks"] == ["Crawl: https://example.com"]
+            assert busy_data["active_video_streams"] == 1
+
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

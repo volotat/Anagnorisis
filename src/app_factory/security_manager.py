@@ -522,6 +522,18 @@ class SecurityManager:
             if path.startswith('/static/'):
                 return None
 
+            # Loopback-only operational status endpoint used by local health
+            # checks and scripts/auto_update.sh (never reachable from LAN or
+            # through a reverse proxy).
+            if path == '/internal/status':
+                peer = request.environ.get('REMOTE_ADDR', '')
+                has_proxy_hdr = any(
+                    h in request.headers for h in ('X-Forwarded-For', 'X-Real-IP', 'Forwarded')
+                )
+                if peer in ('127.0.0.1', '::1') and not has_proxy_hdr:
+                    return None
+                abort(403)
+
             # Before the first Admin account exists, lock everything to /setup.
             if not has_any_users():
                 if path == '/setup':

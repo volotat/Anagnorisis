@@ -255,6 +255,53 @@ The project requires GPU to run properly. When running the project inside the Do
 
 It is **highly preferred** to keep both `project_config` (where the DB and the persistent cache are stored) and `models` folders on SSD, instead of HDD for much more responsive and snappy experience.
 
+## Automatic Updates
+
+Anagnorisis includes a safe host-side updater at [`scripts/auto_update.sh`](scripts/auto_update.sh). It is completely **off by default**. Nothing updates automatically unless you run the script manually or enable a schedule on your server.
+
+**What it does safely:**
+- Checks both the main Anagnorisis repository and any external modules cloned into `modules/<ModuleName>/` for new commits on their tracked branch, pulling with `git pull --ff-only` (refuses to overwrite uncommitted tracked edits and never touches your gitignored configs, models, or logs).
+- Builds the updated Docker image **while the running container keeps serving**, so downtime is only a few seconds during the final restart.
+- Queries the container's loopback-only `/internal/status` endpoint and **waits until important work finishes** before restarting:
+  - Model training (`Train: ...`)
+  - Database / memory migrations and CSV imports
+  - External module crawls and YouTube/WebSearch imports
+  - Active HLS video playback streams
+  - Any currently running GPU indexing/describing batch
+  - *(If the server is still busy after `--wait-timeout`, 30 minutes by default, it leaves the new image built and retries on the next run instead of interrupting active work.)*
+- Takes an online SQLite backup of `project.db` (keeping the last 3 pre-update backups under `<project_config>/database/backups/`) before swapping the container.
+- Verifies the updated container finishes initializing cleanly; if it fails to boot, it **automatically rolls back** all updated git repositories and restores the previous Docker image (`anagnorisis:rollback`).
+
+#### Option A: Run manually whenever you want to update
+
+```bash
+./scripts/auto_update.sh
+```
+
+Useful flags: `./scripts/auto_update.sh --dry-run` (check what would update without making changes), `--force` (skip the idle wait and rebuild immediately), `--no-modules` (only check the main repository), or `--branch <name>`.
+
+#### Option B: Automatic updates via `cron`
+
+Enable automatic checks every 15 minutes with a single command (no `sudo` required):
+
+```bash
+./scripts/auto_update.sh --install-cron
+```
+
+*(Pass a custom interval in minutes if you like, e.g. `./scripts/auto_update.sh --install-cron 30`.)*
+
+Check update logs at any time:
+```bash
+tail -n 50 logs/autoupdate.log
+```
+
+To turn automatic updates off again:
+```bash
+./scripts/auto_update.sh --uninstall-cron
+```
+
+*(If you prefer editing `crontab -e` manually, `--install-cron` simply adds one line: `*/15 * * * * "/path/to/Anagnorisis/scripts/auto_update.sh" >> "/path/to/Anagnorisis/logs/autoupdate.log" 2>&1`.)*
+
 ## Modules
 
 The application is built around a module system. Each module is a self-contained folder inside `modules/` that adds support for a new data type or functionality. Modules are **auto-discovered at startup** — dropping a module folder in and restarting is all that is needed to activate it.

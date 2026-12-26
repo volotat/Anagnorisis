@@ -1,5 +1,15 @@
 # Change History
 
+### Version 0.4.16 (26.12.2026)
+
+*  **Automatic Updates:**
+    *   Added an opt-in host-side updater (`scripts/auto_update.sh`, with one-command `--install-cron` / `--uninstall-cron` setup and instructions in `README.md`) so an always-on homelab instance can stay up to date automatically whenever you push to GitHub.
+    *   Tracks updates for both the main Anagnorisis repository and any external module git repositories cloned under `modules/`.
+    *   Builds the updated Docker image while the live server continues serving, waits until important work finishes (model training, database/memory migrations, YouTube/WebSearch crawls or imports, active video streams, or a running GPU batch) via a new loopback-only `/internal/status` endpoint, creates a rolling online backup of `project.db`, and automatically rolls back both git commits and the Docker image if the new build fails to start.
+*  **Faster Docker Rebuilds:**
+    *   Restructured `Dockerfile` into separate `builder` and `module-reqs` stages so routine code changes in `modules/` and `anagnorisis_core/` keep the heavy `/venv` layer cached and rebuild in a few seconds instead of re-copying Python and CUDA dependencies.
+
+
 ### Version 0.4.15 (25.12.2026)
 
 Anagnorisis now supports multiple users sharing a single server instance—so your media library is described and indexed only once while each person gets their own private ratings, watch/listening history, memory folder, and recommendation model.
