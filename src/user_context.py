@@ -53,7 +53,7 @@ RESERVED_USERNAMES = frozenset({
 # granted folders and capability checks). External/extra modules default to
 # Admin-only unless they opt in with SUPPORTS_MULTI_USER = True AND Admin
 # enables them for the user.
-CORE_MULTI_USER_MODULES = frozenset({'images', 'music', 'text', 'videos', 'train'})
+CORE_MULTI_USER_MODULES = frozenset({'files', 'images', 'music', 'text', 'videos', 'train'})
 
 
 def validate_username(raw_username: str) -> str:

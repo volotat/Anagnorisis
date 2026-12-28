@@ -100,6 +100,8 @@ class ConfigManager:
 
         # Load the user-specific configuration as a clean, isolated object
         user_config_path = os.path.join(project_config_folder_path, 'config.yaml')
+        paths["user_config"] = user_config_path
+        cfg.main.user_config_path = user_config_path
         user_cfg = OmegaConf.create()  # Default to empty config if not present on disk
         user_cfg.servers = [{
             "name": "Local",
@@ -107,6 +109,8 @@ class ConfigManager:
         }]
         if os.path.exists(user_config_path):
             user_cfg = OmegaConf.load(user_config_path)
+            if not hasattr(user_cfg, 'servers') or user_cfg.servers is None:
+                user_cfg.servers = [{"name": "Local", "url": "osfs:///mnt/media/"}]
             print(f"Loaded local user config: {user_config_path}")
         else:
             OmegaConf.save(user_cfg, user_config_path)
@@ -114,3 +118,43 @@ class ConfigManager:
 
         print(f"Database path set to: {paths['database']}")
         return cfg, user_cfg, paths
+
+    @classmethod
+    def save_user_servers(cls, app, servers_list: list[dict]) -> list[dict]:
+        """Update ``app.user_cfg.servers`` in-place and persist atomically to disk.
+
+        Mutating the existing ``OmegaConf`` ``ListConfig`` in-place ensures every
+        already-initialized module's ``FileManager``, the shared ``FileWalker``,
+        ``MetadataIndexer``, ``SecurityManager``, and ``/admin`` folder picker
+        immediately see the updated remote servers without restarting.
+        """
+        normalized = [
+            {"name": str(s["name"]), "url": str(s["url"])}
+            for s in servers_list
+        ]
+
+        user_cfg = getattr(app, 'user_cfg', None)
+        if user_cfg is None:
+            user_cfg = OmegaConf.create({"servers": normalized})
+            app.user_cfg = user_cfg
+        elif hasattr(user_cfg, 'servers') and user_cfg.servers is not None:
+            # In-place replacement preserves shared list identity across all modules
+            new_entries = OmegaConf.create(normalized)
+            user_cfg.servers[:] = [entry for entry in new_entries]
+        else:
+            user_cfg.servers = OmegaConf.create(normalized)
+
+        # Persist atomically to <project_config>/config.yaml
+        user_config_path = (
+            (getattr(app, 'paths', None) or {}).get('user_config')
+            or OmegaConf.select(getattr(app, 'cfg', None), 'main.user_config_path', default=None)
+        )
+        if not user_config_path:
+            from src.user_context import get_project_config_dir
+            user_config_path = os.path.join(get_project_config_dir(app), 'config.yaml')
+
+        os.makedirs(os.path.dirname(user_config_path), exist_ok=True)
+        tmp_path = user_config_path + '.tmp'
+        OmegaConf.save(user_cfg, tmp_path)
+        os.replace(tmp_path, user_config_path)
+        return normalized

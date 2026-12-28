@@ -276,7 +276,7 @@ run_clean() {
     echo "    OK  302  POST /setup (created initial Admin & signed in)"
 
     echo "==> Checking core + admin routes as signed-in Admin..."
-    local routes=("/" "/images" "/music" "/text" "/videos" "/train" "/account" "/admin" "/wiki/change_history.md")
+    local routes=("/" "/files" "/images" "/music" "/text" "/videos" "/train" "/account" "/admin" "/wiki/change_history.md")
     for route in "${routes[@]}"; do
         local body_file="${tmp_dir}/resp.html"
         local status

@@ -336,7 +336,16 @@ See [`modules/_module_template/`](modules/_module_template/) for a fully documen
 
 
 ## Security notes
-The project is meant to be run on the localhost only for now. The default configuration ip address is set to `127.0.0.1` inside `docker-compose.override.yaml` file. This means that the application will only be accessible from the machine it is running on. If you want to access it from other devices on your local network, you can change the port binding in your `docker-compose.override.yaml` to `0.0.0.0:5001:5001`. You can even tunnel it to the internet using services like [ngrok](https://ngrok.com/) or [cloudflare tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/). However, I would strongly recommend against exposing the service to the internet (unless you are 100% know what you are doing) as there is no proper security work has been done yet. 
+
+Anagnorisis should now be safe to run on localhost or share on a trusted local network (LAN). Out of the box it enforces account-based authentication (Argon2id passwords, revocable server-side sessions, CSRF protection, and login rate limiting), single-use 24-hour admin invite links with no public self-registration, read-only non-admin accounts that start with zero folder access until explicitly granted by an admin, same-origin WebSocket protection, unified path-traversal/symlink checks, and a non-root Docker container with read-only application code.
+
+By default, `docker-compose.override.yaml` binds the app to `127.0.0.1:5001:5001` (accessible only on the host machine). When sharing on your LAN:
+
+- **Recommended (HTTPS):** Keep the app bound to `127.0.0.1:5001:5001` and place a TLS 1.3 reverse proxy (such as Caddy or Nginx) in front of it so passwords, invite links, and session cookies are encrypted in transit. Set `ANAGNORISIS_HTTPS=true`, `ANAGNORISIS_PROXY_HOPS=1`, and a persistent random `ANAGNORISIS_SECRET_KEY` in `docker-compose.override.yaml` (see `docker-compose.override.example.yaml`).
+- **Simple home LAN (plain HTTP):** You can change the port binding in `docker-compose.override.yaml` to `0.0.0.0:5001:5001`, keeping in mind that traffic on the local network will not be encrypted without HTTPS.
+- **Public internet:** Exposing the service directly to the open internet is still not recommended unless you know what you are doing. Prefer accessing your homelab remotely through a private VPN such as Tailscale or WireGuard (or a properly configured HTTPS reverse proxy).
+
+The public internet access still requires much stronger security audit that has NOT been done so far. However, if you are able to perform such audit yourself (with special emphasis on agentic penetration tests) and fix everything that needed, you can always share your instance with the world with services like [ngrok](https://ngrok.com/) or [cloudflare tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/).
 
 
 

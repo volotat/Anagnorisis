@@ -1,5 +1,13 @@
 # Change History
 
+### Version 0.4.17 (28.12.2026)
+
+*  **Unified `Files` Module:**
+    *   Added the unified `/files` module showing every non-sidecar file available to the signed-in user (images, audio, videos, text, documents, and other files) in one Grid/List view.
+    *   Supports per-user folder browsing, one-click file-type filter pills (`All`, `Images`, `Audio`, `Videos`, `Text`, `Documents`, `Other`), filename + multimodal semantic content + metadata search, Find Similar, recommendation/rating/size/random sorting, read-only rating display in the grid (preventing accidental ratings), `.meta` viewing/editing, native open-in-new-tab & direct download (`?download=1`), and Admin-only file move/delete.
+    *   Added an Admin-only **Remote Servers** modal inside `/files` to add, edit, test, and remove remote server connections (`webdav://`, `sftp://`, `smb://`, `ftp://`, `s3://`, etc.); changes save atomically to `project_config/config.yaml` and immediately apply across all other modules without a restart.
+
+
 ### Version 0.4.16 (26.12.2026)
 
 *  **Automatic Updates:**

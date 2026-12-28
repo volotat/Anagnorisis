@@ -278,6 +278,7 @@ class RouteManager:
             file_name = basename(clean_path_in_fs)
             _, ext = os.path.splitext(file_name.lower())
             is_active_web = ext in ACTIVE_WEB_EXTS
+            force_download = is_active_web or request.args.get('download') == '1'
 
             try:
                 f = my_fs.open(clean_path_in_fs, 'rb')
@@ -290,7 +291,7 @@ class RouteManager:
                     download_name=file_name,
                     mimetype=mimetype,
                     last_modified=last_modified,
-                    as_attachment=is_active_web,
+                    as_attachment=force_download,
                 )
                 rv.headers['X-Content-Type-Options'] = 'nosniff'
                 if is_active_web:

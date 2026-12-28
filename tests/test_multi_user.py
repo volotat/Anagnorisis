@@ -602,3 +602,324 @@ class TestInviteSystem:
             assert anon.get(f"/invite/{tok_rev}").status_code == 410
         with app.app_context():
             assert list_active_invites() == []
+
+
+class TestUnifiedFilesModule:
+    def test_files_module_all_non_sidecar_types_isolation_filtering_and_download(self, tmp_path, monkeypatch):
+        """Verify the unified 'files' module:
+        - Lists all non-sidecar file types (images, audio, videos, text, documents, other)
+        - Excludes .meta, .preview.png, .preview.jpg sidecars
+        - Enforces per-user folder isolation (0 folders by default, only granted folders after)
+        - Filters accurately by media_type_filter
+        - Supports ?download=1 on /files/<path>
+        - Blocks non-admin move/delete while allowing Admin move
+        """
+        from omegaconf import OmegaConf
+        from types import SimpleNamespace
+        from anagnorisis_core.media.media_types import bundled_media_types_dir
+        import modules.files.serve as files_serve
+        from src.file_manager import FileManager
+        from src.db_models import FilesLibrary
+
+        app, socketio, media_dir, config_dir = _build_multiuser_app(tmp_path, csrf_enabled=False)
+
+        # Populate a realistic mix of file types + sidecars across allowed & private folders
+        (media_dir / "images" / "Family" / "pic.jpg").write_bytes(b"\xff\xd8\xff\xe0")
+        (media_dir / "images" / "Family" / "pic.jpg.meta").write_text("family beach trip")
+        (media_dir / "images" / "Family" / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        (media_dir / "images" / "Family" / "clip.mp4.preview.png").write_bytes(b"\x89PNG\r\n")
+        (media_dir / "images" / "Family" / "notes.txt").write_text("hello world note")
+        (media_dir / "images" / "Family" / "manual.pdf").write_bytes(b"%PDF-1.4\n")
+        (media_dir / "images" / "Family" / "archive.zip").write_bytes(b"PK\x03\x04")
+        (media_dir / "music" / "Jazz" / "track.mp3").write_bytes(b"ID3jazz")
+        (media_dir / "music" / "Private" / "secret.txt").write_text("top secret")
+        (media_dir / "images" / "Secret" / "hidden_pic.jpg").write_bytes(b"\xff\xd8\xff\xe0")
+
+        # Load bundled media_types taxonomy and wire a lightweight FilesModuleServer
+        mt_cfg = OmegaConf.load(os.path.join(bundled_media_types_dir(), "media_types.yaml"))
+        cfg = OmegaConf.merge(mt_cfg, OmegaConf.create({
+            "main": {
+                "project_config_directory": str(config_dir),
+                "cache_path": str(config_dir / "cache"),
+                "embedding_models_path": str(config_dir / "models"),
+            }
+        }))
+        app.cfg = cfg
+        app.user_cfg = OmegaConf.create({
+            "servers": [{"name": "Local", "url": f"osfs://{media_dir}/"}],
+        })
+
+        # Avoid loading GPU ML models in CPU unit test: stub _UnifiedContentEngine & MetadataSearch
+        class _DummyEngine:
+            model_hash = None
+            embedding_dim = 8
+            def initiate(self, *_a, **_kw): pass
+            def get_file_hash(self, fp): return f"h:{os.path.basename(fp)}"
+            def get_metadata(self, fp): return {}
+            def process_text(self, q): return None
+            def process_files(self, files, **_kw): return [[] for _ in files]
+            def compare(self, embs, q): return [float("nan")] * len(embs)
+
+        class _DummyMetadataSearch:
+            def invalidate(self, *_a, **_kw): pass
+            def generate_full_description(self, fp, **_kw): return f"desc:{fp}"
+
+        monkeypatch.setattr(files_serve, "_UnifiedContentEngine", lambda _cfg: _DummyEngine())
+        monkeypatch.setattr(files_serve, "get_metadata_search", lambda _cfg: _DummyMetadataSearch())
+        monkeypatch.setenv("ALLOW_FILE_DELETION", "true")
+
+        server = files_serve.register_module(app, socketio, cfg, app.root_folder)
+        assert files_serve.SUPPORTS_MULTI_USER is True
+
+        with app.app_context():
+            admin = create_initial_admin("alex", "admin-pass-123", app=app)
+            bob = create_user("bob", "bob-pass-1234", role="user", app=app)
+            bob_id = bob.id
+            admin_token = create_session(admin)
+            bob_token = create_session(bob)
+            assert "files" in get_allowed_module_names(app, bob, app.extension_names + ["files"])
+
+        # 1. Bob with ZERO granted folders sees 0 files in unified /files
+        with app.test_client() as bob_http:
+            with bob_http.session_transaction() as sess:
+                sess[SESSION_TOKEN_KEY] = bob_token
+            bob_sio = socketio.test_client(app, flask_test_client=bob_http)
+            res_empty = bob_sio.emit("emit_files_page_get_files", {"path": ""}, callback=True)
+            assert res_empty["total_files"] == 0
+            assert res_empty["files_data"] == []
+            bob_sio.disconnect()
+
+        # 2. Admin grants Bob ONLY images/Family/ and music/Jazz/
+        with app.app_context():
+            set_user_folder_permissions(bob_id, [
+                f"osfs://{media_dir}/images/Family/",
+                f"osfs://{media_dir}/music/Jazz/",
+            ])
+
+        with app.test_client() as bob_http:
+            with bob_http.session_transaction() as sess:
+                sess[SESSION_TOKEN_KEY] = bob_token
+
+            # Check ?download=1 forces Content-Disposition: attachment while default stays inline
+            pic_url = f"/files/osfs://{media_dir}/images/Family/pic.jpg"
+            r_inline = bob_http.get(pic_url)
+            assert r_inline.status_code == 200
+            assert "attachment" not in r_inline.headers.get("Content-Disposition", "").lower()
+            r_dl = bob_http.get(pic_url + "?download=1")
+            assert r_dl.status_code == 200
+            assert "attachment" in r_dl.headers.get("Content-Disposition", "").lower()
+
+            bob_sio = socketio.test_client(app, flask_test_client=bob_http)
+            res_all = bob_sio.emit("emit_files_page_get_files", {"path": "", "media_type_filter": "all"}, callback=True)
+            names = {item["base_name"] for item in res_all["files_data"]}
+            # All 6 non-sidecar files from Family/ + Jazz/ appear; NO sidecars and NO Secret/Private!
+            assert names == {"pic.jpg", "clip.mp4", "notes.txt", "manual.pdf", "archive.zip", "track.mp3"}
+
+            # Verify sidecar metadata detection on pic.jpg and video preview detection on clip.mp4
+            by_name = {item["base_name"]: item for item in res_all["files_data"]}
+            assert by_name["pic.jpg"]["has_meta"] is True
+            assert by_name["pic.jpg"]["file_info"]["media_type"] == "images"
+            assert by_name["clip.mp4"]["file_info"]["media_type"] == "videos"
+            assert by_name["clip.mp4"]["file_info"].get("preview_path", "").endswith("clip.mp4.preview.png")
+            assert by_name["notes.txt"]["file_info"]["preview_text"] == "hello world note"
+            assert by_name["manual.pdf"]["file_info"]["media_type"] == "documents"
+            assert by_name["archive.zip"]["file_info"]["media_type"] == "other"
+            assert by_name["track.mp3"]["file_info"]["media_type"] == "audio"
+
+            # Verify media_type_filter narrows accurately
+            for mtype, expected in [
+                ("images", {"pic.jpg"}),
+                ("audio", {"track.mp3"}),
+                ("videos", {"clip.mp4"}),
+                ("text", {"notes.txt"}),
+                ("documents", {"manual.pdf"}),
+                ("other", {"archive.zip"}),
+            ]:
+                r_filt = bob_sio.emit("emit_files_page_get_files", {"path": "", "media_type_filter": mtype}, callback=True)
+                assert {i["base_name"] for i in r_filt["files_data"]} == expected
+
+            # Non-admin user is blocked from moving or deleting files
+            move_blocked = bob_sio.emit(
+                "emit_files_page_move_files",
+                {"files": [f"osfs://{media_dir}/images/Family/pic.jpg"], "target_folder": f"osfs://{media_dir}/music/Jazz/"},
+                callback=True,
+            )
+            assert isinstance(move_blocked, dict) and "error" in move_blocked
+            trash_blocked = bob_sio.emit(
+                "emit_files_page_send_files_to_trash",
+                [f"osfs://{media_dir}/images/Family/pic.jpg"],
+                callback=True,
+            )
+            assert isinstance(trash_blocked, dict) and "error" in trash_blocked
+            assert (media_dir / "images" / "Family" / "pic.jpg").is_file()
+            bob_sio.disconnect()
+
+        # 3. Admin sees ALL 8 non-sidecar files (including Secret/ and Private/) and CAN move a file + .meta
+        with app.test_client() as admin_http:
+            with admin_http.session_transaction() as sess:
+                sess[SESSION_TOKEN_KEY] = admin_token
+            admin_sio = socketio.test_client(app, flask_test_client=admin_http)
+            res_admin = admin_sio.emit("emit_files_page_get_files", {"path": ""}, callback=True)
+            admin_names = {item["base_name"] for item in res_admin["files_data"]}
+            assert admin_names == {
+                "pic.jpg", "clip.mp4", "notes.txt", "manual.pdf",
+                "archive.zip", "track.mp3", "secret.txt", "hidden_pic.jpg",
+            }
+            move_ok = admin_sio.emit(
+                "emit_files_page_move_files",
+                {"files": [f"osfs://{media_dir}/images/Family/pic.jpg"], "target_folder": f"osfs://{media_dir}/music/Jazz/"},
+                callback=True,
+            )
+            assert move_ok.get("ok") is True and move_ok.get("moved_count") == 1
+            assert (media_dir / "music" / "Jazz" / "pic.jpg").is_file()
+            assert (media_dir / "music" / "Jazz" / "pic.jpg.meta").read_text() == "family beach trip"
+            admin_sio.disconnect()
+
+    def test_files_remote_server_management_admin_only_and_shared_live(self, tmp_path, monkeypatch):
+        """Verify Admin-only add/edit/remove remote servers in 'files':
+        - Blocked for non-admin users
+        - Rejects local/unsafe schemes (osfs://, file://) and '..' traversal
+        - Protects built-in Local server from edit/delete
+        - Redacts credentials in UI list and preserves them when editing name only
+        - Persists to project_config/config.yaml and propagates in-place to other modules' FileManagers
+        - Prunes orphaned UserFolderPermission rows when a remote server is removed
+        """
+        from omegaconf import OmegaConf
+        from anagnorisis_core.media.media_types import bundled_media_types_dir
+        import modules.files.serve as files_serve
+        from src.file_manager import FileManager
+        from src.db_models import FilesLibrary, UserFolderPermission
+
+        app, socketio, media_dir, config_dir = _build_multiuser_app(tmp_path, csrf_enabled=False)
+
+        mt_cfg = OmegaConf.load(os.path.join(bundled_media_types_dir(), "media_types.yaml"))
+        user_cfg_file = config_dir / "config.yaml"
+        cfg = OmegaConf.merge(mt_cfg, OmegaConf.create({
+            "main": {
+                "project_config_directory": str(config_dir),
+                "user_config_path": str(user_cfg_file),
+                "cache_path": str(config_dir / "cache"),
+                "embedding_models_path": str(config_dir / "models"),
+            }
+        }))
+        app.cfg = cfg
+        app.paths["user_config"] = str(user_cfg_file)
+        app.user_cfg = OmegaConf.create({
+            "servers": [{"name": "Local", "url": f"osfs://{media_dir}/"}],
+        })
+        OmegaConf.save(app.user_cfg, str(user_cfg_file))
+
+        class _DummyEngine:
+            model_hash = None
+            embedding_dim = 8
+            def initiate(self, *_a, **_kw): pass
+            def get_file_hash(self, fp): return f"h:{os.path.basename(fp)}"
+            def get_metadata(self, fp): return {}
+
+        class _DummyMetadataSearch:
+            def invalidate(self, *_a, **_kw): pass
+            def generate_full_description(self, fp, **_kw): return ""
+
+        monkeypatch.setattr(files_serve, "_UnifiedContentEngine", lambda _cfg: _DummyEngine())
+        monkeypatch.setattr(files_serve, "get_metadata_search", lambda _cfg: _DummyMetadataSearch())
+
+        files_serve.register_module(app, socketio, cfg, app.root_folder)
+
+        # Simulate another module's FileManager (e.g. Images) initialized before server edits
+        other_fm = FileManager(
+            app=app,
+            cfg=cfg,
+            media_directory=f"osfs://{media_dir}/images/",
+            engine=_DummyEngine(),
+            module_name="images",
+            media_formats=[".jpg"],
+            socketio=socketio,
+            db_schema=FilesLibrary,
+        )
+
+        with app.app_context():
+            admin = create_initial_admin("alex", "admin-pass-123", app=app)
+            bob = create_user("bob", "bob-pass-1234", role="user", app=app)
+            bob_id = bob.id
+            admin_token = create_session(admin)
+            bob_token = create_session(bob)
+
+        # 1. Non-admin is blocked from all server management events
+        with app.test_client() as bob_http:
+            with bob_http.session_transaction() as sess:
+                sess[SESSION_TOKEN_KEY] = bob_token
+            bob_sio = socketio.test_client(app, flask_test_client=bob_http)
+            for ev, payload in [
+                ("emit_files_page_list_servers", {}),
+                ("emit_files_page_add_server", {"name": "Evil", "url": "webdav://192.168.1.99:6001/"}),
+                ("emit_files_page_update_server", {"old_name": "Local", "name": "Hacked", "url": "webdav://192.168.1.99:6001/"}),
+                ("emit_files_page_remove_server", {"name": "Local"}),
+                ("emit_files_page_test_server", {"url": "webdav://192.168.1.99:6001/"}),
+            ]:
+                resp = bob_sio.emit(ev, payload, callback=True)
+                assert isinstance(resp, dict) and "error" in resp, f"Expected error for non-admin {ev}"
+            bob_sio.disconnect()
+
+        # 2. Admin server CRUD + validation + credential redaction + live inheritance + grant cleanup
+        with app.test_client() as admin_http:
+            with admin_http.session_transaction() as sess:
+                sess[SESSION_TOKEN_KEY] = admin_token
+            admin_sio = socketio.test_client(app, flask_test_client=admin_http)
+
+            # Reject local/unsafe schemes and built-in Local removal
+            assert "error" in admin_sio.emit("emit_files_page_add_server", {"name": "Root", "url": "osfs:///etc/"}, callback=True)
+            assert "error" in admin_sio.emit("emit_files_page_add_server", {"name": "File", "url": "file:///etc/"}, callback=True)
+            assert "error" in admin_sio.emit("emit_files_page_add_server", {"name": "Bad", "url": "webdav://192.168.1.50:6001/../../etc"}, callback=True)
+            assert "error" in admin_sio.emit("emit_files_page_remove_server", {"name": "Local"}, callback=True)
+            assert "error" in admin_sio.emit("emit_files_page_update_server", {"old_name": "Local", "name": "Renamed", "url": "webdav://192.168.1.50:6001/"}, callback=True)
+
+            # Add a valid remote WebDAV server with credentials
+            add_res = admin_sio.emit("emit_files_page_add_server", {
+                "name": "Home NAS",
+                "url": "webdav://alice:supersecret@192.168.1.50:6001/Shared",
+            }, callback=True)
+            assert add_res["ok"] is True
+            nas_row = next(s for s in add_res["servers"] if s["name"] == "Home NAS")
+            assert "supersecret" not in nas_row["display_url"]
+            assert nas_row["has_credentials"] is True
+
+            # Verify live propagation to other_fm (other modules inherit without restart!)
+            assert any(s.name == "Home NAS" for s in other_fm.servers)
+            assert any(s.name == "Home NAS" for s in other_fm._walker.servers)
+
+            # Verify persisted on disk in project_config/config.yaml
+            saved_cfg = OmegaConf.load(str(user_cfg_file))
+            assert len(saved_cfg.servers) == 2
+            assert saved_cfg.servers[1].url == "webdav://alice:supersecret@192.168.1.50:6001/Shared/"
+
+            # Edit only the server name, passing back the redacted display_url -> credentials preserved!
+            upd_res = admin_sio.emit("emit_files_page_update_server", {
+                "old_name": "Home NAS",
+                "name": "Family NAS",
+                "url": nas_row["display_url"],
+            }, callback=True)
+            assert upd_res["ok"] is True
+            saved_cfg2 = OmegaConf.load(str(user_cfg_file))
+            assert saved_cfg2.servers[1].name == "Family NAS"
+            assert saved_cfg2.servers[1].url == "webdav://alice:supersecret@192.168.1.50:6001/Shared/"
+            assert any(s.name == "Family NAS" for s in other_fm.servers)
+
+            # Grant Bob a folder on the remote server, then remove the server -> grant pruned!
+            with app.app_context():
+                set_user_folder_permissions(bob_id, [
+                    f"osfs://{media_dir}/music/Jazz/",
+                    "webdav://alice:supersecret@192.168.1.50:6001/Shared/Movies/",
+                ])
+                assert UserFolderPermission.query.filter_by(user_id=bob_id).count() == 2
+
+            rm_res = admin_sio.emit("emit_files_page_remove_server", {"name": "Family NAS"}, callback=True)
+            assert rm_res["ok"] is True
+            assert len(rm_res["servers"]) == 1
+            assert len(other_fm.servers) == 1
+            saved_cfg3 = OmegaConf.load(str(user_cfg_file))
+            assert len(saved_cfg3.servers) == 1
+            with app.app_context():
+                remaining_grants = [r.root_url for r in UserFolderPermission.query.filter_by(user_id=bob_id).all()]
+                assert len(remaining_grants) == 1 and remaining_grants[0].startswith("osfs://")
+
+            admin_sio.disconnect()

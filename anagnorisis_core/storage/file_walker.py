@@ -70,6 +70,23 @@ class FileWalker:
         with self._availability_lock:
             return self._availability.get(url)
 
+    def refresh_servers(self) -> None:
+        """Prune removed server availability entries and probe newly added ones in the background."""
+        current_urls = set(self._allowed_root_urls())
+        to_probe: list[str] = []
+        with self._availability_lock:
+            for stale in [u for u in self._availability if u not in current_urls]:
+                del self._availability[stale]
+            for url in current_urls:
+                if url not in self._availability:
+                    to_probe.append(url)
+
+        if to_probe:
+            def _probe():
+                for url in to_probe:
+                    self._update_availability(url, self._check_server_availability(url))
+            threading.Thread(target=_probe, daemon=True, name="ServerRefreshProbe").start()
+
     # ---- server availability -----------------------------------------
 
     def _update_availability(self, url: str, available: bool) -> None:
@@ -107,10 +124,9 @@ class FileWalker:
     def _monitor_servers_loop(self):
         """Standard Polling Heartbeat: Periodically checks all servers in the background."""
         while True:
-            for server in self.servers:
-                self._update_availability(
-                    server.url, self._check_server_availability(server.url)
-                )
+            # Snapshot server URLs so concurrent edits from the UI never mutate mid-iteration
+            for url in self._allowed_root_urls():
+                self._update_availability(url, self._check_server_availability(url))
             time.sleep(_MONITOR_INTERVAL_SECONDS)
 
     # ---- traversal ----------------------------------------------------
@@ -224,10 +240,10 @@ class FileWalker:
 
         if path == "/":
             # Scanning multiple servers: let each server establish its own pooled connection
-            for server in self.servers:
+            for srv_url in self._allowed_root_urls():
                 try:
                     all_files.extend(self._walk(
-                        server.url, media_exts, progress, status_callback=status_callback
+                        srv_url, media_exts, progress, status_callback=status_callback
                     ))
                 except Exception as e:
                     self._update_availability(server.url, False)
@@ -310,7 +326,7 @@ def get_file_walker(servers, cache_path: str) -> FileWalker:
     """
     if servers is None:
         raise ValueError("get_file_walker needs a servers list.")
-    key = (tuple(sorted(getattr(s, 'url', s['url']) for s in servers)), cache_path)
+    key = (tuple(sorted((s['url'] if isinstance(s, dict) else s.url) for s in servers)), cache_path)
     walker = _WALKERS.get(key)
     if walker is None:
         with _WALKER_LOCK:

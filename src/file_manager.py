@@ -66,18 +66,27 @@ from src.db_models import FilesLibrary
 import fs
 
 
+# Internal Anagnorisis sidecar files that should never appear as standalone
+# user entries when browsing all files (media_formats empty / None).
+_SIDECAR_SUFFIXES = ('.meta', '.preview.png', '.preview.jpg')
+
+
+def _is_sidecar_file(path: str) -> bool:
+    return path.lower().endswith(_SIDECAR_SUFFIXES)
+
+
 class FileManager:
     def __init__(self, app, cfg, media_directory, engine=None, module_name="FileManager", media_formats=None, socketio=None, db_schema=None):
         assert media_directory is not None, "Media directory must be specified"
         assert engine is not None, "Engine must be specified"
         assert socketio is not None, "SocketIO instance must be specified"
-        assert media_formats is not None and len(media_formats) > 0, "Media formats must be specified"
         assert db_schema is not None, "Database schema must be specified"
 
         self.app = app
         self.media_directory = media_directory
         self.module_name = module_name
-        self.media_formats = media_formats
+        # Empty set means "all non-hidden, non-sidecar files" (used by the unified 'files' module).
+        self.media_formats = set(media_formats) if media_formats else set()
         self.common_socket_events = CommonSocketEvents(socketio)
         self.db_schema = db_schema
         self.engine = engine
@@ -333,7 +342,9 @@ class FileManager:
             return list(dict.fromkeys(scoped))
 
         allowed_roots = SecurityManager.get_allowed_roots(self.app, user=user)
-        if is_admin and self.media_directory:
+        # Only append an explicit VFS media_directory (never the virtual "/" all-servers root,
+        # which would otherwise normalize to osfs:/// and widen allowed roots).
+        if is_admin and self.media_directory and self.media_directory != "/":
             try:
                 norm_media = normalize_root_url(self.media_directory)
                 if norm_media not in allowed_roots:
@@ -483,7 +494,7 @@ class FileManager:
                     collected.append(fp)
         return collected
 
-    def get_files(self, path = "", pagination = 0, limit = 100, text_query = None, seed = None, filters: dict = {}, get_file_info = None, mode = 'file-name', order = 'most-relevant', temperature = 0):
+    def get_files(self, path = "", pagination = 0, limit = 100, text_query = None, seed = None, filters: dict = {}, get_file_info = None, mode = 'file-name', order = 'most-relevant', temperature = 0, file_filter = None):
 
         if self.media_directory is None:
             self.show_status(f"{self.module_name} media folder is not set.")
@@ -550,7 +561,16 @@ class FileManager:
         if current_path == "/" and not is_admin:
             all_files = self._walk_roots(allowed_roots, set(self.media_formats))
         else:
-            all_files = self._walk_files_cached(current_path, self.media_formats)
+            all_files = self._walk_files_cached(current_path, set(self.media_formats))
+
+        # In all-files mode (empty media_formats), exclude Anagnorisis sidecars
+        # (.meta, .preview.png, .preview.jpg) so they never appear as standalone cards.
+        if not self.media_formats:
+            all_files = [f for f in all_files if not _is_sidecar_file(f)]
+
+        # Optional per-module filter (e.g. media_type filter pills in the 'files' module)
+        if callable(file_filter):
+            all_files = [f for f in all_files if file_filter(f)]
 
         if len(all_files) == 0:
             self.show_status(f"No files found in '{folder_path}'.")
@@ -572,7 +592,12 @@ class FileManager:
             # Only treat text_query as a file path if it is authorized inside allowed_roots
             # (prevents SSRF or existence probing via arbitrary VFS URLs in search queries).
             query_file_authorized = False
-            if text_query.lower().endswith(tuple(self.media_formats)):
+            looks_like_target_file = (
+                text_query.lower().endswith(tuple(self.media_formats))
+                if self.media_formats
+                else ('://' in text_query and not text_query.endswith('/'))
+            )
+            if looks_like_target_file:
                 try:
                     authorize_vfs_path(text_query, allowed_roots)
                     query_file_authorized = vfs.is_file_exists(text_query)
