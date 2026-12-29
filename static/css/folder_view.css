@@ -33,3 +33,12 @@
 .server-dot.is-pending {
   background-color: #b5b5b5;
 }
+
+/* Keep nested folder trees compact so deep hierarchies remain readable in narrow sidebars. */
+aside.menu .menu-list li ul {
+  margin: 0.25em 0 0.25em 0.45em;
+  padding-left: 0.45em;
+}
+aside.menu .menu-list a {
+  overflow-wrap: anywhere;
+}

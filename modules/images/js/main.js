@@ -129,7 +129,9 @@ import createModuleMetaEditors from '/modules/ModuleMetaEditors.js';
     data.style.wordBreak = 'break-all'; // Keep styling if you had it
   
     $(data).append('<b>Path:</b>&nbsp;' + fileData.file_path + '<br>'); // **Adapt data access to fileData**
-    $(data).append('<b>Hash:</b>&nbsp;' + fileData.hash + '<br>');
+    if (fileData.hash) {
+      $(data).append('<b>Hash:</b>&nbsp;' + fileData.hash + '<br>');
+    }
   
     // Create a new star rating component (need to be created here to be accessible in the closure)
     const starRating = new StarRatingComponent({

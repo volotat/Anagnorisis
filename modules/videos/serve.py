@@ -54,6 +54,7 @@ def generate_preview(video_path, preview_path):
     Both arguments must be real local filesystem paths (use
     ``vfs.resolve_to_local_path`` to convert VFS URLs before calling).
     """
+    clip = None
     try:
         from moviepy.editor import VideoFileClip
         clip = VideoFileClip(video_path)
@@ -61,6 +62,12 @@ def generate_preview(video_path, preview_path):
         clip.save_frame(preview_path, t=middle_time)
     except Exception as e:
         print(f"Error generating preview for {video_path}: {e}")
+    finally:
+        if clip is not None:
+            try:
+                clip.close()
+            except Exception:
+                pass
 
 
 # -------------------------------------------------------------------------
@@ -671,21 +678,27 @@ class VideoModuleServer:
                     last_played_timestamp = play_item.last_played.timestamp()
                     last_played = time_difference(last_played_timestamp, datetime.datetime.now().timestamp())
 
-            # Preview generation (VFS-aware: resolve to local path for moviepy)
+            # Preview generation (VFS-aware: resolve to local path for moviepy).
+            # Skip writing sidecar previews when the target folder is mounted read-only,
+            # and only report preview_path when the generated file actually exists so the
+            # browser does not request a missing file (404).
             basename = os.path.basename(full_path)
             local_path, _temp = vfs.resolve_to_local_path(full_path)
-            preview_local = os.path.join(os.path.dirname(local_path), basename + ".preview.png")
+            preview_dir = os.path.dirname(local_path)
+            preview_local = os.path.join(preview_dir, basename + ".preview.png")
             preview_path = os.path.join(os.path.dirname(full_path), basename + ".preview.png")
 
-            if not os.path.exists(preview_local):
+            if not os.path.exists(preview_local) and os.access(preview_dir, os.W_OK):
                 self.cse.show_search_status(f"Generating preview for {basename}...")
                 try:
                     generate_preview(local_path, preview_local)
-                    self.cse.show_search_status(f"Generated preview for {basename}.")
+                    if os.path.exists(preview_local):
+                        self.cse.show_search_status(f"Generated preview for {basename}.")
                 except Exception as e:
                     print(f"Error generating preview for {basename}: {e}")
                     self.cse.show_search_status(f"Failed to generate preview for {basename}.")
 
+            resolved_preview_path = preview_path if os.path.exists(preview_local) else None
             file_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
 
             return {
@@ -693,7 +706,7 @@ class VideoModuleServer:
                 "model_rating": model_rating,
                 "rating_is_stale": rating_is_stale,
                 "last_played": last_played,
-                "preview_path": preview_path,
+                "preview_path": resolved_preview_path,
                 "file_size": convert_size(file_size),
                 "resolution": "N/A",
                 "length": "N/A",

@@ -187,23 +187,58 @@
           themeSwitcher.classList.remove('is-active');
         }
       });
+
+      // --- Mobile Navbar Burger & User Menu Toggle ---
+      // Bulma hides .navbar-menu below 1024px unless .is-active is toggled via .navbar-burger.
+      const navbarBurgers = document.querySelectorAll('.navbar-burger');
+      navbarBurgers.forEach((burger) => {
+        burger.addEventListener('click', () => {
+          const targetId = burger.dataset.target;
+          const targetEl = targetId ? document.getElementById(targetId) : null;
+          const isActive = burger.classList.toggle('is-active');
+          burger.setAttribute('aria-expanded', isActive ? 'true' : 'false');
+          if (targetEl) {
+            targetEl.classList.toggle('is-active', isActive);
+          }
+        });
+      });
+
+      const userAccountMenu = document.getElementById('user-account-menu');
+      if (userAccountMenu) {
+        const userAccountLink = userAccountMenu.querySelector('.navbar-link');
+        if (userAccountLink) {
+          userAccountLink.addEventListener('click', (e) => {
+            e.preventDefault();
+            userAccountMenu.classList.toggle('is-active');
+          });
+        }
+        document.addEventListener('click', (e) => {
+          if (!userAccountMenu.contains(e.target)) {
+            userAccountMenu.classList.remove('is-active');
+          }
+        });
+      }
     });
 
   </script>
 
   <nav class="navbar is-light" role="navigation" aria-label="main navigation">
-    <div class="navbar-menu">
-      <div class="navbar-brand">
-        <a class="navbar-item" href="/">
-          <img src="/static/ana_icon.svg" width="80" height="100%">
-        </a>
-    
-        <a role="button" class="navbar-burger" aria-label="menu" aria-expanded="false" data-target="navbarBasicExample">
-          <span aria-hidden="true"></span>
-          <span aria-hidden="true"></span>
-          <span aria-hidden="true"></span>
-        </a>
-      </div>
+    <!-- navbar-brand MUST be a direct child of .navbar (outside .navbar-menu) so the logo and
+         mobile burger button stay visible below Bulma's 1024px desktop breakpoint. -->
+    <div class="navbar-brand">
+      <a class="navbar-item" href="/">
+        <img src="/static/ana_icon.svg" width="80" height="100%">
+      </a>
+
+      <a role="button" class="navbar-burger" aria-label="menu" aria-expanded="false" data-target="anagnorisisNavbar">
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+        <span aria-hidden="true"></span>
+      </a>
+    </div>
+
+    <div id="anagnorisisNavbar" class="navbar-menu">
 
       <div class="navbar-start">
         {% for name in core_pages %}

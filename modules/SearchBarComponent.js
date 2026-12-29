@@ -14,6 +14,7 @@ export default class SearchBarComponent {
       showTemperature: true,
       temperatures: [0, 1, 5],
       keywords: [],                       // ['recommendation', 'rating', ...]
+      placeholder: 'Write your search query or paste a file path...',
       autoSyncUrl: true,                  // update URL on search and reload
       ensureDefaultsInUrl: true,          // if params missing on load -> add and reload
       paramNames: {
@@ -196,7 +197,7 @@ export default class SearchBarComponent {
     searchCtrl.innerHTML = `
       <div class="field has-addons">
         <div class="control is-expanded">
-          <input class="input is-fullwidth" type="text" placeholder="Write your search query or place a path to a music file here.">
+          <input class="input is-fullwidth" type="text">
         </div>
         <div class="control">
           <button class="button is-info">Search</button>
@@ -204,6 +205,7 @@ export default class SearchBarComponent {
       </div>
     `;
     this.searchInput = searchCtrl.querySelector('input');
+    this.searchInput.placeholder = this.options.placeholder;
     this.searchButton = searchCtrl.querySelector('button');
     controlsField.appendChild(searchCtrl);
 

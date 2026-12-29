@@ -33,12 +33,26 @@ import StarRatingComponent from '/modules/StarRating.js';
     videoPreviewContainer.style.alignItems = 'center';
     videoPreviewContainer.style.overflow = 'hidden'; // Ensure image doesn't overflow
 
-    const image = document.createElement('img');
-    image.src = '/files/' + fileData.file_info.preview_path; // Use preview_path
-    image.style.maxWidth = '100%';
-    image.style.maxHeight = '100%';
-    image.style.objectFit = 'contain';
-    videoPreviewContainer.appendChild(image);
+    const showFallbackIcon = () => {
+      videoPreviewContainer.innerHTML = '';
+      videoPreviewContainer.classList.add('has-background-light');
+      const icon = document.createElement('i');
+      icon.className = 'fas fa-film fa-3x has-text-grey';
+      videoPreviewContainer.appendChild(icon);
+    };
+
+    if (fileData.file_info && fileData.file_info.preview_path) {
+      const image = document.createElement('img');
+      image.src = '/files/' + fileData.file_info.preview_path; // Use preview_path
+      image.style.maxWidth = '100%';
+      image.style.maxHeight = '100%';
+      image.style.objectFit = 'contain';
+      image.onerror = showFallbackIcon;
+      videoPreviewContainer.appendChild(image);
+    } else {
+      // No sidecar preview available (e.g. read-only media mount)
+      showFallbackIcon();
+    }
     return videoPreviewContainer;
   }
 
@@ -70,11 +84,13 @@ import StarRatingComponent from '/modules/StarRating.js';
     filePathElement.appendChild(document.createTextNode('\u00A0' + (fileData.file_path || '')));
     dataContainer.appendChild(filePathElement);
 
-    // Hash
-    const hashElement = document.createElement('p');
-    hashElement.className = 'file-info file-hash';
-    hashElement.innerHTML = `<b>Hash:</b>&nbsp;${fileData.hash}`;
-    dataContainer.appendChild(hashElement);
+    // Hash (only show when provided by backend)
+    if (fileData.hash) {
+      const hashElement = document.createElement('p');
+      hashElement.className = 'file-info file-hash';
+      hashElement.innerHTML = `<b>Hash:</b>&nbsp;${fileData.hash}`;
+      dataContainer.appendChild(hashElement);
+    }
 
     // User Rating
     const userRatingElement = document.createElement('p');

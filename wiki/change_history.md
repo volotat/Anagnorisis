@@ -1,5 +1,13 @@
 # Change History
 
+### Version 0.5.0 (29.12.2026)
+
+*  **Fresh-Install & UI Polish:**
+    *   Fixed the top navigation bar on narrow/mobile screens (`< 1024px`) so the brand icon and responsive hamburger menu stay visible and toggle navigation and account controls cleanly.
+    *   Fixed `/videos` when video folders are mounted read-only: skips writing `.preview.png` sidecars on read-only mounts and shows a clean fallback video icon instead of triggering a 404 image error.
+    *   Updated the shared search bar placeholder to apply to all file types, hid empty `Hash: undefined` fields on `/images` and `/videos`, removed leftover static pagination ellipses on empty/single-page views, and tightened nested sidebar folder tree indentation so deep folders stay legible.
+
+
 ### Version 0.4.17 (28.12.2026)
 
 *  **Unified `Files` Module:**
