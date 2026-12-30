@@ -33,6 +33,9 @@ services:
     # build:
     #   args:
     #     GPU_BACKEND: rocm
+    #     # Optional: override the PyTorch wheel index for a specific driver/kernel
+    #     # (default for rocm is https://download.pytorch.org/whl/rocm6.4):
+    #     # PYTORCH_INDEX_URL: https://download.pytorch.org/whl/rocm6.2.4
     # deploy: !reset {}
     # devices:
     #   - /dev/kfd

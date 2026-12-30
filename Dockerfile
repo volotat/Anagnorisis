@@ -21,19 +21,32 @@ ENV PATH="/venv/bin:$PATH"
 # PyTorch CUDA wheels bundle their own libcudart/cuBLAS, so no CUDA base image needed.
 RUN pip install --no-cache-dir --upgrade pip
 
-# Install torch with selected backend (CUDA, ROCm or CPU)
+# Install torch with selected backend (CUDA, ROCm or CPU).
+# Note: rocm6.2 stopped receiving PyTorch wheels at 2.5.1, which transformers>=5.5
+# rejects (requires PyTorch >= 2.6). rocm6.4 ships matching PyTorch 2.9.x wheels.
+# Set PYTORCH_INDEX_URL in docker-compose.override.yaml to override the wheel
+# index for a specific host driver (e.g. rocm6.2.4, rocm7.1, cu126, cu128).
 ARG GPU_BACKEND=cuda
-RUN case "$GPU_BACKEND" in \
-      cuda) IDX=https://download.pytorch.org/whl/cu124 ;; \
-      rocm) IDX=https://download.pytorch.org/whl/rocm6.2 ;; \
-      cpu)  IDX=https://download.pytorch.org/whl/cpu ;; \
-      *) echo "GPU_BACKEND must be cuda, rocm or cpu, got '$GPU_BACKEND'" >&2; exit 1 ;; \
-    esac \
+ARG PYTORCH_INDEX_URL=""
+RUN if [ -n "$PYTORCH_INDEX_URL" ]; then \
+      IDX="$PYTORCH_INDEX_URL"; \
+    else \
+      case "$GPU_BACKEND" in \
+        cuda) IDX=https://download.pytorch.org/whl/cu124 ;; \
+        rocm) IDX=https://download.pytorch.org/whl/rocm6.4 ;; \
+        cpu)  IDX=https://download.pytorch.org/whl/cpu ;; \
+        *) echo "GPU_BACKEND must be cuda, rocm or cpu, got '$GPU_BACKEND'" >&2; exit 1 ;; \
+      esac; \
+    fi \
  && pip install --no-cache-dir torch torchvision torchaudio --index-url "$IDX"
 
 # Copy and install main requirements
 COPY requirements.txt /tmp/
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+# Fail fast at build time if transformers disables PyTorch due to a version
+# mismatch (so broken images are caught during build rather than on boot).
+RUN python -c "import torch, transformers; assert transformers.utils.is_torch_available(), f'transformers {transformers.__version__} rejected torch {torch.__version__}'; print(f'Verified torch {torch.__version__} with transformers {transformers.__version__}')"
 
 # ── Stage 2: module-reqs ─────────────────────────────────────────────────────
 # Extract ONLY modules/*/requirements.txt into /reqs/ so BuildKit's content

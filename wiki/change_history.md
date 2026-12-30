@@ -1,5 +1,13 @@
 # Change History
 
+### Version 0.5.1 (?)
+
+*  **AMD ROCm Docker Fix:**
+    *   Updated the `GPU_BACKEND=rocm` PyTorch wheel index in `Dockerfile` from `rocm6.2` (which capped out at PyTorch `2.5.1` and was rejected by `transformers>=5.5`, causing every module to fail startup) to `rocm6.4` (PyTorch `2.9.x`).
+    *   Added an optional `PYTORCH_INDEX_URL` Docker build argument (documented in `docker-compose.override.example.yaml`) so machines with older or newer GPU drivers can select a custom PyTorch wheel index without editing `Dockerfile`.
+    *   Added a build-time verification step confirming `transformers` accepts the installed PyTorch build before producing an image.
+
+
 ### Version 0.5.0 (29.12.2026)
 
 *  **Fresh-Install & UI Polish:**
