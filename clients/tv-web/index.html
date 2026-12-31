@@ -33,14 +33,15 @@
       <div id="setup-step-server" class="setup-step">
         <label class="field-label" for="input-server-url">Anagnorisis Server Address</label>
         <div class="input-row">
-          <input id="input-server-url" class="tv-input" type="url" data-focusable
+          <input id="input-server-url" class="tv-input" type="text" inputmode="url" data-focusable
+                 data-submit-target="btn-connect-server"
                  placeholder="http://anagnorisis.local:5001" autocomplete="off">
           <button id="btn-connect-server" class="tv-btn is-primary" type="button" data-focusable>
             Connect
           </button>
         </div>
         <p class="field-hint">
-          Enter your Anagnorisis server address, e.g. <code>http://anagnorisis.local:5001</code> or a LAN IP such as <code>http://192.168.1.100:5001</code>.
+          Enter your Anagnorisis server address, e.g. <code>http://anagnorisis.local:5001</code> or a LAN IP such as <code>http://192.168.1.100:5001</code>. Press <strong>Done</strong> on the keyboard or <strong>Right / Down</strong> to select Connect.
         </p>
       </div>
 
@@ -83,6 +84,7 @@
                    placeholder="username" autocomplete="username">
             <label class="field-label" for="input-password">Password</label>
             <input id="input-password" class="tv-input" type="password" data-focusable
+                   data-submit-target="btn-login-submit"
                    placeholder="password" autocomplete="current-password">
             <div class="form-actions">
               <button id="btn-login-submit" class="tv-btn is-primary" type="button" data-focusable>
@@ -153,7 +155,7 @@
        =================================================================== -->
   <div id="player-overlay" class="player-overlay is-hidden" data-nav-scope="player">
     <!-- Video / YouTube surface -->
-    <video id="tv-video" class="player-video is-hidden" playsinline></video>
+    <video id="tv-video" class="player-video is-hidden" crossorigin="anonymous" playsinline></video>
     <div id="tv-avplay-surface" class="player-avplay is-hidden"></div>
 
     <!-- Photo surface -->
@@ -222,6 +224,7 @@
           <button id="hud-btn-next" class="tv-btn" type="button" data-focusable>Next</button>
           <button id="hud-btn-slideshow" class="tv-btn is-hidden" type="button" data-focusable>Slideshow</button>
           <button id="hud-btn-quality" class="tv-btn is-hidden" type="button" data-focusable>1080p</button>
+          <button id="hud-btn-normalize" class="tv-btn is-hidden" type="button" data-focusable>Loudness: On</button>
           <button id="hud-btn-similar" class="tv-btn is-hidden" type="button" data-focusable>Find Similar</button>
           <button id="hud-btn-background" class="tv-btn is-hidden" type="button" data-focusable>Browse While Playing</button>
           <button id="hud-btn-close" class="tv-btn" type="button" data-focusable>Back</button>
@@ -254,7 +257,7 @@
   </div>
 
   <!-- Hidden audio element for background music playback -->
-  <audio id="tv-audio" preload="auto"></audio>
+  <audio id="tv-audio" crossorigin="anonymous" preload="auto"></audio>
 
   <!-- Toast feedback -->
   <div id="tv-toast" class="tv-toast is-hidden" role="status" aria-live="polite"></div>

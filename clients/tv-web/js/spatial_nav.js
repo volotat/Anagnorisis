@@ -15,6 +15,8 @@ export const REMOTE_KEYS = {
   BACKSPACE: 8,
   ESCAPE: 27,
   TIZEN_BACK: 10009,
+  TIZEN_IME_DONE: 65376,
+  TIZEN_IME_CANCEL: 65385,
   WEBOS_BACK: 461,
   MEDIA_PLAY: 415,
   MEDIA_PAUSE: 19,
@@ -78,6 +80,10 @@ export class SpatialNavigator {
     if (!el || !isVisible(el)) return false;
     if (this.focusedEl && this.focusedEl !== el) {
       this.focusedEl.classList.remove('is-focused');
+      // Explicitly blur text inputs so Samsung Tizen's IME releases focus cleanly
+      if (this.focusedEl.tagName === 'INPUT' || this.focusedEl.tagName === 'TEXTAREA') {
+        try { this.focusedEl.blur(); } catch (_) {}
+      }
     }
     this.focusedEl = el;
     el.classList.add('is-focused');
@@ -182,7 +188,9 @@ export class SpatialNavigator {
         return;
       }
 
-      // Back button (Tizen 10009, webOS 461, Escape, or Backspace outside text inputs)
+      // Back button (Tizen 10009, webOS 461, Escape, or Backspace outside text inputs).
+      // If pressed while a text input is focused, exit the input onto the next button first
+      // so the user is never trapped inside an input field on a TV remote.
       if (
         code === REMOTE_KEYS.TIZEN_BACK ||
         code === REMOTE_KEYS.WEBOS_BACK ||
@@ -190,6 +198,11 @@ export class SpatialNavigator {
         (key === 'Backspace' && !isTextInput)
       ) {
         e.preventDefault();
+        if (isTextInput) {
+          try { document.activeElement.blur(); } catch (_) {}
+          this.move('right') || this.move('down') || this.move('up');
+          return;
+        }
         if (this.handlers.onBack) this.handlers.onBack();
         return;
       }
@@ -256,14 +269,58 @@ export class SpatialNavigator {
         return;
       }
 
-      // Inside text inputs: allow Left/Right cursor editing, let Up/Down leave the field
+      // Inside text inputs: handle Samsung Tizen IME Done/Cancel keys and allow
+      // D-pad arrows (Up/Down, plus Right at end of text and Left at start) to
+      // move smoothly out to adjacent buttons like Connect or Search.
       if (isTextInput) {
+        const inputEl = document.activeElement;
+        const val = typeof inputEl.value === 'string' ? inputEl.value : '';
+        let caretAtStart = true;
+        let caretAtEnd = true;
+        try {
+          if (typeof inputEl.selectionStart === 'number' && typeof inputEl.selectionEnd === 'number') {
+            caretAtStart = inputEl.selectionStart === 0 && inputEl.selectionEnd === 0;
+            caretAtEnd = inputEl.selectionStart >= val.length && inputEl.selectionEnd >= val.length;
+          }
+        } catch (_) {
+          // Some input types do not expose selectionStart; allow leaving via arrows.
+        }
+
+        // Samsung TV on-screen keyboard "Done" (65376) -> submit / focus primary button
+        if (code === REMOTE_KEYS.TIZEN_IME_DONE) {
+          e.preventDefault();
+          try { inputEl.blur(); } catch (_) {}
+          const targetId = inputEl.dataset && inputEl.dataset.submitTarget;
+          const targetBtn = targetId ? document.getElementById(targetId) : null;
+          if (targetBtn && isVisible(targetBtn)) {
+            this.focus(targetBtn, { scroll: false });
+            targetBtn.click();
+          } else {
+            this.move('right') || this.move('down');
+          }
+          return;
+        }
+
+        // Samsung TV on-screen keyboard "Cancel" (65385) -> leave input cleanly
+        if (code === REMOTE_KEYS.TIZEN_IME_CANCEL) {
+          e.preventDefault();
+          try { inputEl.blur(); } catch (_) {}
+          this.move('right') || this.move('down') || this.move('up');
+          return;
+        }
+
         if (key === 'ArrowUp' || code === REMOTE_KEYS.UP) {
           e.preventDefault();
-          this.move('up');
+          this.move('up') || this.move('left');
         } else if (key === 'ArrowDown' || code === REMOTE_KEYS.DOWN) {
           e.preventDefault();
-          this.move('down');
+          this.move('down') || this.move('right');
+        } else if ((key === 'ArrowRight' || code === REMOTE_KEYS.RIGHT) && caretAtEnd) {
+          e.preventDefault();
+          this.move('right') || this.move('down');
+        } else if ((key === 'ArrowLeft' || code === REMOTE_KEYS.LEFT) && caretAtStart) {
+          e.preventDefault();
+          this.move('left') || this.move('up');
         }
         return;
       }

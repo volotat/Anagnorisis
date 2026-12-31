@@ -13,6 +13,9 @@
 import StarRatingComponent from './components/StarRating.js';
 import PlaylistManager from './components/PlaylistManager.js';
 import SongControlPanel from './components/SongControlPanel.js';
+import { AudioNormalizer } from './components/AudioNormalizer.js';
+
+const sharedAudioNormalizer = new AudioNormalizer();
 
 /** Safely encode VFS paths containing '#', '?', or '%' into `/files/<path>`. */
 export function buildServeUrl(vfsPath, download = false) {
@@ -169,7 +172,7 @@ export function createViewer({ schema, socket, rootEl, openActionById }) {
 function _createAudioDeckViewer({ rootEl, socket }) {
   const deckWrap = document.createElement('div');
   deckWrap.innerHTML = `
-    <audio controls id="audio_player" autoplay class="is-hidden"></audio>
+    <audio controls id="audio_player" crossorigin="anonymous" autoplay class="is-hidden"></audio>
     <nav id="song_control_panel_dectivated" class="navbar is-fixed-bottom is-mobile is-light m-0 p-4 is-flex is-flex-direction-column song-control-panel">
       <div class="navbar-item level is-justify-content-center">
         <button class="button is-info update_playlist" disabled>Play as playlist</button>
@@ -222,6 +225,11 @@ function _createAudioDeckViewer({ rootEl, socket }) {
   playlistPanel.addEventListener('mouseleave', () => { playlistPanel.style.width = '0'; });
 
   const audioPlayer = deckWrap.querySelector('#audio_player');
+  audioPlayer.addEventListener('play', () => {
+    sharedAudioNormalizer.setBypass(false);
+    sharedAudioNormalizer.attach(audioPlayer);
+  });
+  audioPlayer.addEventListener('loadedmetadata', () => sharedAudioNormalizer.resetGain());
   const playlistManager = new PlaylistManager(
     audioPlayer,
     $('#playlist_content'),
@@ -631,7 +639,7 @@ function _createYouTubeViewer({ rootEl, socket, events, schema, openActionById }
   modal.innerHTML = `
     <div class="modal-background" id="yt-player-modal-bg"></div>
     <div class="modal-content">
-      <video id="yt-modal-video" controls playsinline preload="none">
+      <video id="yt-modal-video" crossorigin="anonymous" controls playsinline preload="none">
         Your browser does not support the video tag.
       </video>
       <div id="yt-modal-error"></div>
@@ -657,6 +665,11 @@ function _createYouTubeViewer({ rootEl, socket, events, schema, openActionById }
   rootEl.appendChild(modal);
 
   const video = modal.querySelector('#yt-modal-video');
+  video.addEventListener('play', () => {
+    sharedAudioNormalizer.setBypass(false);
+    sharedAudioNormalizer.attach(video);
+  });
+  video.addEventListener('loadedmetadata', () => sharedAudioNormalizer.resetGain());
   const errorEl = modal.querySelector('#yt-modal-error');
   const titleEl = modal.querySelector('#yt-modal-title');
   const authorEl = modal.querySelector('#yt-modal-author');

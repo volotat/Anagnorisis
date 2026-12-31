@@ -2,15 +2,16 @@
 
 ### Version 0.5.1 (?)
 
-*  **Multi-Client architecture"**
+*  **Multi-Client Architecture:**
     *   Added a versioned JSON REST API (`/api/v1/*`) with revocable per-user Bearer token authentication (scoped to each user's granted folders and personal recommendation model), server-side resized thumbnails, HTTP Range streaming, HLS playback control, text/Markdown reading, and 0–10 rating & watch/play tracking.
     *   Added a YouTube-TV-style **6-character device pairing flow**: TV and agent clients display a short code you approve in one click under `/account` → *Pair a TV or Device* (with per-device session listing and revocation), so you never have to type passwords on a TV remote.
     *   Fixed a bug in the Music module where `length` filtering returned an unexpected response shape.
-*  **TV Mode:**
+*  **TV Mode & Universal Loudness Normalization:**
     *   Added a 10-foot, remote-friendly **TV Mode** (`clients/tv-web/`) usable directly in any browser at `/tv/` (accessible from the account menu) and packaged as a native Samsung Smart TV `.wgt` app under `clients/tizen/`.
     *   Supports Home recommendation shelves, D-pad spatial navigation, remote 0–10 ratings, folder browsing, full filename/semantic-content/semantic-metadata search, Find Similar, background music playback, photo slideshows, text/article reading, and video/YouTube playback across all allowed modules.
+    *   Added universal audio loudness normalization across videos, YouTube streams, and music: server-side FFmpeg EBU R128 normalization (`loudnorm=I=-16:TP=-1.5:LRA=11`, configurable via `videos.normalize_audio`) plus a real-time Web Audio RMS leveler and soft-knee limiter on direct playback and audio streams (with a `Loudness: On/Off` toggle in the TV Player HUD).
     *   Updated [clients/tizen/build.sh](clients/tizen/build.sh) to automatically build, sign, and deploy `.wgt` packages to a Samsung TV using either `apps2samsung-cli` or Tizen Studio CLI.
-*  **Schema-Driven UI Architecturet:**
+*  **Schema-Driven UI Architecture:**
     *   Moved the entire desktop web application (templates, shared JS components, and offline static assets) cleanly into `clients/webapp/`, alongside `clients/tv-web/`, `clients/tizen/`, `clients/mcp/`, and placeholders for future `clients/ios/` and `clients/android/` apps.
     *   Replaced per-module HTML/JS/CSS files with pure-Python declarative structural descriptors (`modules/<name>/ui_schema.py`, served via `GET /api/v1/modules`) so every client builds its interface automatically from the same module definitions (while preserving a legacy template fallback for unmigrated third-party modules).
     *   Standardized module ordering across all clients: **Files → Images → Music → Text → Videos → External modules** (followed by **Train** on desktop web).

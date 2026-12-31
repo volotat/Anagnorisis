@@ -12,6 +12,8 @@
  * Every mode includes remote-friendly 0-10 rating controls and queue navigation.
  */
 import { iconSvg } from './icons.js';
+import { AudioNormalizer } from './audio_normalizer.js';
+import { REMOTE_KEYS } from './spatial_nav.js';
 
 const YOUTUBE_QUALITIES = ['1080', '720', '480', 'best'];
 
@@ -35,9 +37,11 @@ export class TvPlayer {
     this.onRated = onRated;
     this.onFindSimilar = onFindSimilar;
 
+    this.appShell = document.getElementById('app-shell');
     this.overlay = document.getElementById('player-overlay');
     this.videoEl = document.getElementById('tv-video');
     this.audioEl = document.getElementById('tv-audio');
+    this.normalizer = new AudioNormalizer();
     this.avplaySurface = document.getElementById('tv-avplay-surface');
     this.photoStage = document.getElementById('tv-photo-stage');
     this.photoImg = document.getElementById('tv-photo-img');
@@ -74,6 +78,7 @@ export class TvPlayer {
     this.btnNext = document.getElementById('hud-btn-next');
     this.btnSlideshow = document.getElementById('hud-btn-slideshow');
     this.btnQuality = document.getElementById('hud-btn-quality');
+    this.btnNormalize = document.getElementById('hud-btn-normalize');
     this.btnSimilar = document.getElementById('hud-btn-similar');
     this.btnBackground = document.getElementById('hud-btn-background');
     this.btnClose = document.getElementById('hud-btn-close');
@@ -102,8 +107,10 @@ export class TvPlayer {
     this.hlsInstance = null;
     this.activeHlsStreamId = null;
     this.usingAvPlay = false;
+    this.avPlayPaused = false;
     this.youtubeQuality = '1080';
     this.hudTimer = null;
+    this.hudHideCleanupTimer = null;
     this.slideshowTimer = null;
     this.readerFontPx = 22;
     this.bgMusicActive = false;
@@ -124,6 +131,14 @@ export class TvPlayer {
     this.btnClose.addEventListener('click', () => this.close());
     this.btnSlideshow.addEventListener('click', () => this.toggleSlideshow());
     this.btnQuality.addEventListener('click', () => this.cycleYoutubeQuality());
+    if (this.btnNormalize) {
+      this.btnNormalize.addEventListener('click', () => {
+        const on = this.normalizer.toggle();
+        this._syncNormalizeButton();
+        this.onToast(`Audio Loudness Normalization: ${on ? 'On' : 'Off'}`);
+        this.showHud();
+      });
+    }
     this.btnBackground.addEventListener('click', () => this.minimizeMusicToBackground());
     this.btnSimilar.addEventListener('click', () => {
       if (this.currentItem && this.onFindSimilar) {
@@ -145,8 +160,27 @@ export class TvPlayer {
 
     // Video events
     this.videoEl.addEventListener('timeupdate', () => this._syncProgress());
-    this.videoEl.addEventListener('play', () => this._updatePlayButton(false));
-    this.videoEl.addEventListener('pause', () => this._updatePlayButton(true));
+    this.videoEl.addEventListener('play', () => {
+      this._updatePlayButton(false);
+      // Schedule HUD fade once playback actually begins (even if buffering/HLS
+      // took longer than the initial open timeout), without popping HUD back up
+      // if it is already hidden.
+      if (this.isOpen && (this.mode === 'video' || this.mode === 'youtube') && !this._isHudHidden()) {
+        this.showHud(true, 2200);
+      }
+    });
+    this.videoEl.addEventListener('playing', () => {
+      this._updatePlayButton(false);
+      if (this.isOpen && (this.mode === 'video' || this.mode === 'youtube') && !this._isHudHidden()) {
+        this.showHud(true, 2000);
+      }
+    });
+    this.videoEl.addEventListener('pause', () => {
+      this._updatePlayButton(true);
+      if (this.isOpen && (this.mode === 'video' || this.mode === 'youtube')) {
+        this.showHud(false);
+      }
+    });
     this.videoEl.addEventListener('ended', () => {
       if (this.isOpen && (this.mode === 'video' || this.mode === 'youtube')) {
         if (this.index < this.queue.length - 1) {
@@ -240,6 +274,9 @@ export class TvPlayer {
     this.isOpen = true;
 
     this.overlay.classList.remove('is-hidden');
+    // Hide the underlying browse shell completely so the left nav menu & grid
+    // can never appear over or bleed through fullscreen video on Samsung TV.
+    if (this.appShell) this.appShell.classList.add('is-hidden');
     this.miniBar.classList.add('is-hidden');
     this.nav.pushScope(this.overlay);
 
@@ -350,6 +387,10 @@ export class TvPlayer {
     this.btnSlideshow.classList.toggle('is-hidden', this.mode !== 'image');
     this.btnQuality.classList.toggle('is-hidden', this.mode !== 'youtube');
     this.btnQuality.textContent = `${this.youtubeQuality}p`;
+    if (this.btnNormalize) {
+      this.btnNormalize.classList.toggle('is-hidden', !isTimeBased);
+      this._syncNormalizeButton();
+    }
     this.btnBackground.classList.toggle('is-hidden', this.mode !== 'audio');
 
     const canSim =
@@ -436,10 +477,13 @@ export class TvPlayer {
         });
         if (started && token === this._playToken) {
           this.usingAvPlay = true;
+          this.avPlayPaused = false;
+          document.documentElement.classList.add('is-avplay-active');
           this.videoEl.classList.add('is-hidden');
           this.avplaySurface.classList.remove('is-hidden');
           this._setSpinner(false);
           this.nav.focus(this.btnPlay, { scroll: false });
+          this.showHud(true, 2200);
           return;
         }
       } catch (_) {
@@ -455,28 +499,57 @@ export class TvPlayer {
     this.nav.focus(this.btnPlay, { scroll: false });
   }
 
+  _syncNormalizeButton() {
+    if (!this.btnNormalize) return;
+    this.btnNormalize.textContent = `Loudness: ${this.normalizer.enabled ? 'On' : 'Off'}`;
+  }
+
   _startDirectVideoWithHlsFallback(item, directUrl, token) {
+    // Enable client-side real-time loudness normalization for Direct Play
+    this.normalizer.setBypass(false);
+    this.normalizer.attach(this.videoEl);
+    this.normalizer.resetGain();
+
     let fellBack = false;
-    const onError = () => {
+    const triggerFallback = (msg) => {
       if (fellBack || token !== this._playToken) return;
       fellBack = true;
       this.videoEl.removeEventListener('error', onError);
-      this.onToast('Switching to server HLS stream...');
+      this.videoEl.removeEventListener('loadeddata', onReady);
+      this.videoEl.removeEventListener('playing', onPlayingCheck);
+      this.onToast(msg || 'Switching to server HLS stream...');
       this._startHlsPlayback(item, token);
     };
+    const onError = () => triggerFallback('Switching to server HLS stream...');
+    const checkHasVideoTrack = () => {
+      if (fellBack || token !== this._playToken) return;
+      // Many smart TVs decode audio (AAC) while silently failing on unsupported
+      // video codecs (10-bit H.264, HEVC/hev1, AV1, MPEG-4), leaving videoWidth === 0.
+      if (this.videoEl.videoWidth === 0 || this.videoEl.videoHeight === 0) {
+        triggerFallback('Unsupported video codec — switching to HLS...');
+      }
+    };
+    const onPlayingCheck = () => {
+      setTimeout(checkHasVideoTrack, 700);
+    };
     const onReady = () => {
-      if (token !== this._playToken) return;
+      if (fellBack || token !== this._playToken) return;
       this._setSpinner(false);
       this.videoEl.play().catch(() => {});
+      setTimeout(checkHasVideoTrack, 900);
     };
 
     this.videoEl.addEventListener('error', onError, { once: true });
     this.videoEl.addEventListener('loadeddata', onReady, { once: true });
+    this.videoEl.addEventListener('playing', onPlayingCheck, { once: true });
     this.videoEl.src = directUrl;
     this.videoEl.load();
   }
 
   async _startHlsPlayback(item, token) {
+    // Server FFmpeg HLS already applies EBU R128 loudnorm (-16 LUFS); bypass
+    // client leveling so audio is never double-compressed.
+    this.normalizer.setBypass(true);
     this._setSpinner(true, 'Transcoding video stream (HLS)...');
     try {
       const resp = await this.api.startHls(item.file_path);
@@ -486,12 +559,23 @@ export class TvPlayer {
       }
       this.activeHlsStreamId = resp.stream_id;
       const playlistUrl = this.api.mediaUrl(resp.stream_url);
+      const isTizen = /Tizen/i.test(navigator.userAgent || '') || typeof window.tizen !== 'undefined';
+      const supportsNativeHls = Boolean(this.videoEl.canPlayType('application/vnd.apple.mpegurl'));
 
-      if (window.Hls && window.Hls.isSupported()) {
+      const startHlsJs = () => {
+        if (!window.Hls || !window.Hls.isSupported()) {
+          this._setSpinner(false);
+          this.onToast('HLS streaming not supported in this browser.');
+          return;
+        }
         const hls = new window.Hls({
           maxBufferLength: 60,
           maxMaxBufferLength: 120,
-          enableWorker: true,
+          // Disable Blob Web Workers on Samsung Tizen / file:// origin where
+          // MSE worker threads commonly stall video frames (audio-only black screen).
+          enableWorker: !(isTizen || window.location.protocol === 'file:'),
+          lowLatencyMode: false,
+          backBufferLength: 30,
           xhrSetup: (xhr) => {
             if (this.api.token) {
               xhr.setRequestHeader('Authorization', `Bearer ${this.api.token}`);
@@ -512,9 +596,31 @@ export class TvPlayer {
         });
         hls.loadSource(playlistUrl);
         hls.attachMedia(this.videoEl);
-      } else if (this.videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+      };
+
+      // On Samsung Tizen TVs, native HTML5 HLS playback avoids Tizen's fragile MSE
+      // pipeline (which often yields audio-only black screens with hls.js).
+      if (isTizen && supportsNativeHls) {
+        let nativeFailed = false;
+        const onNativeErr = () => {
+          if (nativeFailed || token !== this._playToken) return;
+          nativeFailed = true;
+          startHlsJs();
+        };
+        this.videoEl.addEventListener('error', onNativeErr, { once: true });
+        this.videoEl.addEventListener('loadedmetadata', () => {
+          if (nativeFailed || token !== this._playToken) return;
+          this._setSpinner(false);
+          this.videoEl.play().catch(() => {});
+        }, { once: true });
+        this.videoEl.src = playlistUrl;
+        this.videoEl.load();
+      } else if (window.Hls && window.Hls.isSupported()) {
+        startHlsJs();
+      } else if (supportsNativeHls) {
         this.videoEl.src = playlistUrl;
         this.videoEl.addEventListener('loadedmetadata', () => {
+          if (token !== this._playToken) return;
           this._setSpinner(false);
           this.videoEl.play().catch(() => {});
         }, { once: true });
@@ -532,6 +638,9 @@ export class TvPlayer {
 
   async _loadYoutubeVideo(item, token) {
     this.videoEl.classList.remove('is-hidden');
+    this.normalizer.setBypass(false);
+    this.normalizer.attach(this.videoEl);
+    this.normalizer.resetGain();
     this._setSpinner(true, `Resolving YouTube stream (${this.youtubeQuality}p)...`);
     try {
       const resp = await this.api.resolveYoutubeStream(item.youtube_id, this.youtubeQuality);
@@ -539,10 +648,24 @@ export class TvPlayer {
       const playUrl = this.api.mediaUrl(resp.stream_url);
       this.api.trackEvent({ module: 'YouTube', event: 'view', youtube_id: item.youtube_id });
 
+      const checkYtVideo = () => {
+        if (token !== this._playToken) return;
+        if (this.videoEl.videoWidth === 0 || this.videoEl.videoHeight === 0) {
+          const nextQ = this.youtubeQuality === '1080' ? '720' : (this.youtubeQuality === '720' ? '480' : null);
+          if (nextQ) {
+            this.youtubeQuality = nextQ;
+            this.btnQuality.textContent = `${nextQ}p`;
+            this.onToast(`Switching YouTube stream to ${nextQ}p...`);
+            this._loadYoutubeVideo(item, token);
+          }
+        }
+      };
+
       this.videoEl.addEventListener('loadeddata', () => {
         if (token !== this._playToken) return;
         this._setSpinner(false);
         this.videoEl.play().catch(() => {});
+        setTimeout(checkYtVideo, 1000);
       }, { once: true });
       this.videoEl.addEventListener('error', () => {
         if (token !== this._playToken) return;
@@ -571,6 +694,9 @@ export class TvPlayer {
 
   _startAudioItem(item) {
     if (!item || !item.stream_url) return;
+    this.normalizer.setBypass(false);
+    this.normalizer.attach(this.audioEl);
+    this.normalizer.resetGain();
     this.bgMusicActive = true;
     this.bgMusicQueue = this.queue.length ? this.queue : this.bgMusicQueue;
     this.bgMusicIndex = this.isOpen && this.mode === 'audio' ? this.index : this.bgMusicIndex;
@@ -715,8 +841,9 @@ export class TvPlayer {
   togglePlayPause() {
     if (this.usingAvPlay && window.ANAG_TIZEN) {
       const paused = window.ANAG_TIZEN.toggleAVPlay();
+      this.avPlayPaused = Boolean(paused);
       this._updatePlayButton(paused);
-      this.showHud();
+      this.showHud(!paused);
       return;
     }
     const media = this._activeMediaEl();
@@ -758,17 +885,61 @@ export class TvPlayer {
     if (first) this.nav.focus(first, { scroll: false });
   }
 
-  showHud(autoHide = true) {
-    this.hud.classList.remove('is-faded');
+  _isHudHidden() {
+    return this.hud.classList.contains('is-faded') || this.hud.classList.contains('is-hidden');
+  }
+
+  _isVideoPlaying() {
+    if (this.mode !== 'video' && this.mode !== 'youtube') return false;
+    if (this.usingAvPlay) return !this.avPlayPaused;
+    const media = this._activeMediaEl();
+    return Boolean(media && !media.paused && !media.ended);
+  }
+
+  showHud(autoHide = true, delayMs = 3000) {
     clearTimeout(this.hudTimer);
+    clearTimeout(this.hudHideCleanupTimer);
+    this.hud.classList.remove('is-hidden');
+    this.hud.classList.remove('is-faded');
     if (autoHide && (this.mode === 'video' || this.mode === 'youtube')) {
       this.hudTimer = setTimeout(() => {
-        const media = this._activeMediaEl();
-        if (this.isOpen && media && !media.paused) {
-          this.hud.classList.add('is-faded');
+        if (this.isOpen && this._isVideoPlaying()) {
+          this.hideHud();
         }
-      }, 4500);
+      }, delayMs);
     }
+  }
+
+  hideHud() {
+    clearTimeout(this.hudTimer);
+    clearTimeout(this.hudHideCleanupTimer);
+    this.hud.classList.add('is-faded');
+    // Remove focus from HUD buttons so no bright white outline floats over the video
+    if (this.nav.focusedEl && this.hud.contains(this.nav.focusedEl)) {
+      this.nav.focusedEl.classList.remove('is-focused');
+      try { this.nav.focusedEl.blur(); } catch (_) {}
+    }
+    // Remove HUD from layout/compositor once the fade finishes so Tizen WebView
+    // cannot leave any residual foreground overlay above hardware video frames.
+    this.hudHideCleanupTimer = setTimeout(() => {
+      if (this.hud.classList.contains('is-faded')) {
+        this.hud.classList.add('is-hidden');
+      }
+    }, 220);
+  }
+
+  /** Called by app.js on Back key: hide visible HUD on first press while playing,
+   *  then close the player on the next Back press (just like YouTube TV). */
+  handleBackPress() {
+    if (!this.readerRatingModal.classList.contains('is-hidden')) {
+      this.closeReaderRatingModal();
+      return;
+    }
+    if (this._isVideoPlaying() && !this._isHudHidden() && this.nav.focusedEl !== this.btnClose) {
+      this.hideHud();
+      return;
+    }
+    this.close();
   }
 
   _updatePlayButton(isPaused) {
@@ -791,6 +962,29 @@ export class TvPlayer {
   handleKeyDown(e, code) {
     if (!this.isOpen) return false;
 
+    // Never intercept Back, Media transport, or Color keys here — let
+    // SpatialNavigator route them directly to handleBackPress / handleMediaKey / handleColorKey.
+    if (
+      code === REMOTE_KEYS.TIZEN_BACK ||
+      code === REMOTE_KEYS.WEBOS_BACK ||
+      e.key === 'Escape' ||
+      e.key === 'Backspace' ||
+      code === REMOTE_KEYS.MEDIA_PLAY ||
+      code === REMOTE_KEYS.MEDIA_PAUSE ||
+      code === REMOTE_KEYS.MEDIA_PLAY_PAUSE ||
+      code === REMOTE_KEYS.MEDIA_STOP ||
+      code === REMOTE_KEYS.MEDIA_REWIND ||
+      code === REMOTE_KEYS.MEDIA_FAST_FORWARD ||
+      code === REMOTE_KEYS.MEDIA_NEXT ||
+      code === REMOTE_KEYS.MEDIA_PREV ||
+      code === REMOTE_KEYS.COLOR_RED ||
+      code === REMOTE_KEYS.COLOR_GREEN ||
+      code === REMOTE_KEYS.COLOR_YELLOW ||
+      code === REMOTE_KEYS.COLOR_BLUE
+    ) {
+      return false;
+    }
+
     if (this.mode === 'reader') {
       if (!this.readerRatingModal.classList.contains('is-hidden')) return false;
       if (e.key === 'ArrowDown' || code === 40) {
@@ -808,8 +1002,8 @@ export class TvPlayer {
       return false;
     }
 
-    // Wake faded HUD on any remote press during video playback
-    if (this.hud.classList.contains('is-faded')) {
+    // Wake faded HUD on directional/Enter press during video playback
+    if (this._isHudHidden()) {
       this.showHud();
       if (e.key === 'ArrowLeft' || code === 37) {
         e.preventDefault();
@@ -854,6 +1048,7 @@ export class TvPlayer {
   }
 
   _stopVideoOnly() {
+    document.documentElement.classList.remove('is-avplay-active');
     if (this.usingAvPlay && window.ANAG_TIZEN) {
       window.ANAG_TIZEN.stopAVPlay();
       this.usingAvPlay = false;
@@ -882,6 +1077,7 @@ export class TvPlayer {
     }
     this._playToken++;
     clearTimeout(this.hudTimer);
+    clearTimeout(this.hudHideCleanupTimer);
     this._stopSlideshow();
     this._stopVideoOnly();
 
@@ -897,6 +1093,7 @@ export class TvPlayer {
     this.isOpen = false;
     this.mode = null;
     this.overlay.classList.add('is-hidden');
+    if (this.appShell) this.appShell.classList.remove('is-hidden');
     this.nav.popScope(this.overlay);
 
     if (this.bgMusicActive) {

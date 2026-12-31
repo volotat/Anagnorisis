@@ -119,7 +119,7 @@ class AnagnorisisTvApp {
   _bindSetupEvents() {
     document.getElementById('btn-connect-server').addEventListener('click', () => this.connectServer());
     this.inputServerUrl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' || (e.keyCode || e.which) === 13) {
         e.preventDefault();
         this.connectServer();
       }
@@ -137,7 +137,7 @@ class AnagnorisisTvApp {
     const submitLogin = () => this.submitPasswordLogin();
     document.getElementById('btn-login-submit').addEventListener('click', submitLogin);
     document.getElementById('input-password').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' || (e.keyCode || e.which) === 13) {
         e.preventDefault();
         submitLogin();
       }
@@ -520,6 +520,7 @@ class AnagnorisisTvApp {
       <div class="toolbar-stack">
         <div class="search-inline-row">
           <input id="mod-search-input" class="tv-input" type="text" data-focusable
+                 data-submit-target="mod-search-go"
                  placeholder="Search ${escapeHtml(mod.title || mod.name)} or select a sort chip below..."
                  value="${escapeHtml(st.text_query || '')}">
           <button id="mod-search-go" class="tv-btn is-primary" type="button" data-focusable>Search</button>
@@ -566,7 +567,7 @@ class AnagnorisisTvApp {
     };
     document.getElementById('mod-search-go').addEventListener('click', runSearch);
     searchInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' || (e.keyCode || e.which) === 13) {
         e.preventDefault();
         runSearch();
       }
@@ -748,6 +749,7 @@ class AnagnorisisTvApp {
       <div class="toolbar-stack">
         <div class="search-inline-row">
           <input id="global-search-input" class="tv-input" type="text" data-focusable
+                 data-submit-target="global-search-go"
                  placeholder="Type a search phrase, description, or pick a keyword..."
                  value="${escapeHtml(ss.query)}">
           <button id="global-search-go" class="tv-btn is-primary" type="button" data-focusable>Search</button>
@@ -775,7 +777,7 @@ class AnagnorisisTvApp {
 
     document.getElementById('global-search-go').addEventListener('click', execute);
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' || (e.keyCode || e.which) === 13) {
         e.preventDefault();
         execute();
       }
@@ -1072,7 +1074,7 @@ class AnagnorisisTvApp {
 
   handleBack() {
     if (this.player.isOpen) {
-      this.player.close();
+      this.player.handleBackPress();
       return;
     }
     if (!this.folderOverlay.classList.contains('is-hidden')) {

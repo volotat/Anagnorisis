@@ -879,14 +879,30 @@ class VideoModuleServer:
             print(f"Error getting video metadata: {e}")
             duration = 0
 
-        # Build FFmpeg command for HLS
+        # Build FFmpeg command for HLS:
+        #   - Force 8-bit yuv420p Main profile H.264 so Samsung TVs, Safari,
+        #     and mobile hardware decoders never play audio-only black screens
+        #     on 10-bit / HDR / 4:2:2 / 4:4:4 source videos.
+        #   - Apply EBU R128 loudness normalization (-16 LUFS, -1.5 dBTP) by
+        #     default so switching between quiet and loud videos never causes
+        #     sudden volume jumps.
+        normalize_audio = bool(
+            getattr(getattr(self.cfg, 'videos', None), 'normalize_audio', True)
+        )
         cmd = [
             'ffmpeg',
             '-loglevel', 'error',
             '-i', video_path,
             '-c:v', 'libx264',
+            '-profile:v', 'main',
+            '-level', '4.1',
+            '-pix_fmt', 'yuv420p',
             '-preset', 'ultrafast',
             '-tune', 'zerolatency',
+        ]
+        if normalize_audio:
+            cmd.extend(['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11'])
+        cmd.extend([
             '-c:a', 'aac',
             '-ar', '44100',
             '-ac', '2',
@@ -902,7 +918,7 @@ class VideoModuleServer:
             '-start_number', '0',
             '-hls_segment_filename', os.path.join(temp_dir, 'segment_%03d.ts'),
             master_playlist,
-        ]
+        ])
 
         process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.active_transcodings[stream_id]['process'] = process

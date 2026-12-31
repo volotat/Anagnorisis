@@ -892,14 +892,33 @@ html, body {
   flex-direction: column;
 }
 
-.player-video,
-.player-avplay {
+.player-video {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
-  background: #000000;
+  background: transparent;
+  z-index: 1;
+}
+
+.player-avplay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  z-index: 1;
+}
+
+/* Samsung Tizen AVPlay renders on a hardware plane behind the WebView; make
+   ancestor containers transparent whenever AVPlay is active. */
+html.is-avplay-active,
+html.is-avplay-active body,
+html.is-avplay-active .app-shell,
+html.is-avplay-active .player-overlay,
+html.is-avplay-active .player-avplay {
+  background: transparent !important;
 }
 
 .player-photo-stage {
@@ -1093,20 +1112,21 @@ html, body {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 32px 48px;
+  padding: 28px 44px;
   background: linear-gradient(
     to bottom,
-    rgba(0, 0, 0, 0.78) 0%,
-    rgba(0, 0, 0, 0) 24%,
-    rgba(0, 0, 0, 0) 56%,
-    rgba(0, 0, 0, 0.88) 100%
+    rgba(0, 0, 0, 0.72) 0%,
+    rgba(0, 0, 0, 0) 18%,
+    rgba(0, 0, 0, 0) 64%,
+    rgba(0, 0, 0, 0.84) 100%
   );
-  transition: opacity 220ms ease;
+  transition: opacity 200ms ease, visibility 200ms ease;
   z-index: 104;
 }
 
 .player-hud.is-faded {
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 
