@@ -180,3 +180,7 @@ instances/*
 .env
 
 .vscode
+
+# Packaged TV / mobile client build outputs
+clients/tizen/dist/
+*.wgt

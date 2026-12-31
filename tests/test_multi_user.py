@@ -59,8 +59,8 @@ def _build_multiuser_app(tmp_path, *, csrf_enabled=True, db_uri=None):
     (config_dir / "modules" / "YouTube" / "PrivateChannel").mkdir(parents=True, exist_ok=True)
     (config_dir / "database").mkdir(parents=True, exist_ok=True)
 
-    templates_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "modules"))
-    static_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static"))
+    templates_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "webapp", "templates"))
+    static_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "webapp", "static"))
 
     app = Flask(__name__, template_folder=templates_dir, static_folder=static_dir)
     app.config["TESTING"] = True

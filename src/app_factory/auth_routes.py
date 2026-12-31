@@ -16,14 +16,18 @@ from src.user_manager import (
     SetupAlreadyCompletedError,
     UserError,
     accept_invite,
+    approve_device_pairing,
     authenticate_user,
     change_password,
     create_initial_admin,
     create_session,
     get_valid_invite,
     has_any_users,
+    hash_session_token,
+    list_user_sessions,
     resolve_session,
     revoke_session,
+    revoke_session_by_id,
     verify_password,
 )
 
@@ -252,13 +256,36 @@ def register_auth_routes(app) -> None:
                         success = "Password updated. Other active sessions have been signed out."
                     except UserError as exc:
                         error = str(exc)
+            elif action == 'pair_device':
+                pair_code = request.form.get('pair_code', '')
+                try:
+                    paired = approve_device_pairing(user, pair_code)
+                    success = f"Device '{paired.device_name}' paired and signed in as {user.username}."
+                except UserError as exc:
+                    error = str(exc)
+            elif action == 'revoke_session':
+                sid = request.form.get('session_id', '')
+                try:
+                    if revoke_session_by_id(user.id, int(sid)):
+                        success = "Device session revoked."
+                    else:
+                        error = "Session not found."
+                except (TypeError, ValueError):
+                    error = "Invalid session ID."
 
         paths = get_user_paths(user, app=app, create=False)
+        current_token = session.get(SESSION_TOKEN_KEY)
+        current_token_hash = hash_session_token(current_token) if current_token else None
+        active_sessions = list_user_sessions(user.id)
+        prefill_pair_code = (request.args.get('pair_code', '') or '').strip()[:16]
         return render_template(
             '_auth/account.html',
             current_page='account',
             user=user,
             user_paths=paths,
+            active_sessions=active_sessions,
+            current_token_hash=current_token_hash,
+            prefill_pair_code=prefill_pair_code,
             error=error,
             success=success,
             cfg=app.cfg,

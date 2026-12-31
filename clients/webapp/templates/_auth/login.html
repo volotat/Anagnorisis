@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <script>
+      (function() {
+        var t = localStorage.getItem('anagnorisis-theme') || 'light';
+        document.documentElement.setAttribute('data-theme', t);
+      })();
+    </script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Anagnorisis — Sign In</title>
+    <link rel="icon" href="/static/favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" href="/static/icons/favicon-32.png" sizes="32x32">
+    <link rel="stylesheet" href="/static/css/bulma_1.0.0.min.css">
+    <link rel="stylesheet" href="/static/css/themes.css">
+    <link rel="stylesheet" href="/static/css/font-awesome-6.4.2-css-all.min.css"/>
+</head>
+<body>
+<section class="hero is-fullheight">
+  <div class="hero-body">
+    <div class="container">
+      <div class="columns is-centered">
+        <div class="column is-5-tablet is-4-desktop">
+          <div class="box p-5">
+            <div class="has-text-centered mb-4">
+              <img src="/static/icons/icon-192.png" alt="Anagnorisis" style="height: 72px; width: 72px; border-radius: 16px; object-fit: cover;">
+              <h1 class="title is-4 mt-3 mb-1">Anagnorisis</h1>
+              <p class="subtitle is-6 has-text-grey">Sign in to continue</p>
+            </div>
+
+            {% if error %}
+            <div class="notification is-danger is-light is-size-7">
+              {{ error }}
+            </div>
+            {% endif %}
+
+            <form method="post" action="/login" autocomplete="on">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="next" value="{{ next_url }}">
+
+              <div class="field">
+                <label class="label is-small" for="username">Username</label>
+                <div class="control has-icons-left">
+                  <input class="input" id="username" name="username" type="text"
+                         value="{{ username_value }}"
+                         required autofocus autocomplete="username">
+                  <span class="icon is-small is-left"><i class="fas fa-user"></i></span>
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="label is-small" for="password">Password</label>
+                <div class="control has-icons-left">
+                  <input class="input" id="password" name="password" type="password"
+                         required autocomplete="current-password">
+                  <span class="icon is-small is-left"><i class="fas fa-lock"></i></span>
+                </div>
+              </div>
+
+              <div class="field mt-5">
+                <button class="button is-primary is-fullwidth" type="submit">
+                  <span class="icon"><i class="fas fa-right-to-bracket"></i></span>
+                  <span>Sign In</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+</body>
+</html>

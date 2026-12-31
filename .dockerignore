@@ -26,3 +26,10 @@ experiments/
 research/
 old_code/
 project_info/
+
+# External TV/mobile packaging artifacts (clients/webapp/ and clients/tv-web/
+# ARE copied into the server image so both desktop and /tv work out of the box)
+clients/tizen/
+clients/ios/
+clients/android/
+*.wgt

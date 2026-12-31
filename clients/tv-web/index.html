@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Anagnorisis TV</title>
+  <link rel="icon" type="image/png" href="vendor/icon-64.png">
+  <link rel="stylesheet" href="css/tv.css">
+  <!-- Offline vendored playback & markdown libraries (shared by /tv and Tizen .wgt) -->
+  <script src="vendor/hls.min.js"></script>
+  <script src="vendor/marked.min.js"></script>
+  <script src="vendor/purify.min.js"></script>
+</head>
+<body>
+  <!-- ===================================================================
+       1. SERVER SETUP & SIGN-IN / PAIRING SCREEN
+       Shown on first run on Samsung TV or when visiting /tv/ while signed out in a browser.
+       =================================================================== -->
+  <div id="setup-screen" class="screen is-hidden" data-nav-scope="setup">
+    <div class="setup-card">
+      <div class="setup-brand">
+        <img src="vendor/icon-512.png" alt="Anagnorisis" class="setup-logo">
+        <div>
+          <h1 class="setup-title">Anagnorisis TV</h1>
+          <p class="setup-subtitle">Local semantic search &amp; personal recommendations</p>
+        </div>
+      </div>
+
+      <div id="setup-error" class="setup-alert is-error is-hidden"></div>
+      <div id="setup-info" class="setup-alert is-info is-hidden"></div>
+
+      <!-- Step A: Server URL -->
+      <div id="setup-step-server" class="setup-step">
+        <label class="field-label" for="input-server-url">Anagnorisis Server Address</label>
+        <div class="input-row">
+          <input id="input-server-url" class="tv-input" type="url" data-focusable
+                 placeholder="http://anagnorisis.local:5001" autocomplete="off">
+          <button id="btn-connect-server" class="tv-btn is-primary" type="button" data-focusable>
+            Connect
+          </button>
+        </div>
+        <p class="field-hint">
+          Enter your Anagnorisis server address, e.g. <code>http://anagnorisis.local:5001</code> or a LAN IP such as <code>http://192.168.1.100:5001</code>.
+        </p>
+      </div>
+
+      <!-- Step B: Sign-In Options (TV Pairing Code OR Password) -->
+      <div id="setup-step-auth" class="setup-step is-hidden">
+        <div class="auth-mode-tabs">
+          <button id="tab-pair-mode" class="tv-chip is-active" type="button" data-focusable>
+            Pair with 6-Digit Code (Recommended for TV)
+          </button>
+          <button id="tab-password-mode" class="tv-chip" type="button" data-focusable>
+            Username &amp; Password
+          </button>
+          <button id="btn-change-server" class="tv-chip" type="button" data-focusable>
+            Change Server
+          </button>
+        </div>
+
+        <!-- Panel 1: 6-character TV Device Pairing (like YouTube TV) -->
+        <div id="panel-pair" class="auth-panel">
+          <div class="pair-code-box">
+            <div class="pair-label">Enter this code on your phone or computer:</div>
+            <div id="pair-user-code" class="pair-code">--- ---</div>
+            <div class="pair-instructions">
+              Open <strong id="pair-verify-url">http://anagnorisis.local:5001/account</strong>, sign in, and approve this code under <strong>Pair a TV or Device</strong>.
+            </div>
+            <div id="pair-status" class="pair-status">Waiting for approval...</div>
+          </div>
+          <div class="pair-actions">
+            <button id="btn-new-pair-code" class="tv-btn" type="button" data-focusable>
+              Generate New Code
+            </button>
+          </div>
+        </div>
+
+        <!-- Panel 2: Direct Username + Password Login -->
+        <div id="panel-password" class="auth-panel is-hidden">
+          <div class="form-stack">
+            <label class="field-label" for="input-username">Username</label>
+            <input id="input-username" class="tv-input" type="text" data-focusable
+                   placeholder="username" autocomplete="username">
+            <label class="field-label" for="input-password">Password</label>
+            <input id="input-password" class="tv-input" type="password" data-focusable
+                   placeholder="password" autocomplete="current-password">
+            <div class="form-actions">
+              <button id="btn-login-submit" class="tv-btn is-primary" type="button" data-focusable>
+                Sign In
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================
+       2. MAIN YOUTUBE-TV APPLICATION SHELL
+       =================================================================== -->
+  <div id="app-shell" class="app-shell is-hidden">
+    <!-- Left Navigation Rail -->
+    <aside id="nav-rail" class="nav-rail" aria-label="Main navigation">
+      <div class="nav-brand">
+        <img src="vendor/icon-512.png" alt="" class="nav-logo">
+        <span class="nav-brand-text">Anagnorisis</span>
+      </div>
+
+      <nav id="nav-items" class="nav-items">
+        <!-- Populated dynamically: Home, Search, every allowed module, Settings -->
+      </nav>
+    </aside>
+
+    <!-- Main Content Viewport -->
+    <main id="main-stage" class="main-stage" tabindex="-1">
+      <div id="view-container" class="view-container">
+        <!-- Active view rendered here by app.js -->
+      </div>
+    </main>
+
+    <!-- Persistent Background Music Mini-Bar (when audio plays while browsing) -->
+    <div id="music-mini-bar" class="music-mini-bar is-hidden">
+      <button id="mini-open-player" class="mini-track-btn" type="button" data-focusable>
+        <span class="mini-eq-dot"></span>
+        <span id="mini-track-title" class="mini-track-title">Now Playing</span>
+      </button>
+      <div class="mini-controls">
+        <button id="mini-prev" class="tv-icon-btn" type="button" data-focusable aria-label="Previous"></button>
+        <button id="mini-play-pause" class="tv-icon-btn is-primary" type="button" data-focusable aria-label="Play or Pause"></button>
+        <button id="mini-next" class="tv-icon-btn" type="button" data-focusable aria-label="Next"></button>
+        <button id="mini-stop" class="tv-icon-btn" type="button" data-focusable aria-label="Stop"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================
+       3. FOLDER PICKER OVERLAY (D-pad navigable folder tree)
+       =================================================================== -->
+  <div id="folder-overlay" class="overlay-backdrop is-hidden" data-nav-scope="folder-modal">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <h2 id="folder-overlay-title" class="drawer-title">Browse Folders</h2>
+        <button id="btn-close-folders" class="tv-btn" type="button" data-focusable>Close</button>
+      </div>
+      <div id="folder-tree-list" class="folder-tree-list">
+        <!-- Populated dynamically -->
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================
+       4. FULL-SCREEN CONSUMPTION PLAYER (Video, YouTube, Music, Photo, Text)
+       =================================================================== -->
+  <div id="player-overlay" class="player-overlay is-hidden" data-nav-scope="player">
+    <!-- Video / YouTube surface -->
+    <video id="tv-video" class="player-video is-hidden" playsinline></video>
+    <div id="tv-avplay-surface" class="player-avplay is-hidden"></div>
+
+    <!-- Photo surface -->
+    <div id="tv-photo-stage" class="player-photo-stage is-hidden">
+      <img id="tv-photo-img" class="player-photo-img" alt="">
+    </div>
+
+    <!-- Music surface -->
+    <div id="tv-music-stage" class="player-music-stage is-hidden">
+      <div class="music-artwork-card">
+        <div id="music-art-icon" class="music-art-icon"></div>
+        <h2 id="music-now-title" class="music-now-title"></h2>
+        <p id="music-now-subtitle" class="music-now-subtitle"></p>
+      </div>
+    </div>
+
+    <!-- Text / WebSearch reader surface -->
+    <div id="tv-reader-stage" class="player-reader-stage is-hidden">
+      <div class="reader-top-bar">
+        <div class="reader-meta">
+          <h2 id="reader-title" class="reader-title"></h2>
+          <p id="reader-subtitle" class="reader-subtitle"></p>
+        </div>
+        <div class="reader-controls">
+          <button id="btn-reader-font-dec" class="tv-btn" type="button" data-focusable>A-</button>
+          <button id="btn-reader-font-inc" class="tv-btn" type="button" data-focusable>A+</button>
+          <button id="btn-reader-rate" class="tv-btn" type="button" data-focusable>Rate</button>
+          <button id="btn-reader-close" class="tv-btn is-primary" type="button" data-focusable>Back</button>
+        </div>
+      </div>
+      <div id="reader-body" class="reader-body" tabindex="0"></div>
+    </div>
+
+    <!-- Shared Player Loading Spinner -->
+    <div id="player-spinner" class="player-spinner is-hidden">
+      <div class="spinner-ring"></div>
+      <div id="player-spinner-text" class="spinner-text">Loading...</div>
+    </div>
+
+    <!-- Auto-Hiding YouTube-TV Player HUD (Video, YouTube, Music, Photo) -->
+    <div id="player-hud" class="player-hud">
+      <div class="hud-top">
+        <div class="hud-title-block">
+          <div id="hud-title" class="hud-title"></div>
+          <div id="hud-subtitle" class="hud-subtitle"></div>
+        </div>
+        <div id="hud-badge-area" class="hud-badges"></div>
+      </div>
+
+      <div class="hud-bottom">
+        <!-- Seek / Progress bar (Video & Music) -->
+        <div id="hud-progress-wrap" class="hud-progress-wrap">
+          <span id="hud-time-current" class="hud-time">0:00</span>
+          <div id="hud-progress-track" class="hud-progress-track">
+            <div id="hud-progress-fill" class="hud-progress-fill"></div>
+          </div>
+          <span id="hud-time-total" class="hud-time">0:00</span>
+        </div>
+
+        <!-- Primary Transport & Action Buttons -->
+        <div id="hud-controls-row" class="hud-controls-row">
+          <button id="hud-btn-prev" class="tv-btn" type="button" data-focusable>Prev</button>
+          <button id="hud-btn-rew" class="tv-btn" type="button" data-focusable>-15s</button>
+          <button id="hud-btn-play" class="tv-btn is-primary" type="button" data-focusable>Pause</button>
+          <button id="hud-btn-fwd" class="tv-btn" type="button" data-focusable>+15s</button>
+          <button id="hud-btn-next" class="tv-btn" type="button" data-focusable>Next</button>
+          <button id="hud-btn-slideshow" class="tv-btn is-hidden" type="button" data-focusable>Slideshow</button>
+          <button id="hud-btn-quality" class="tv-btn is-hidden" type="button" data-focusable>1080p</button>
+          <button id="hud-btn-similar" class="tv-btn is-hidden" type="button" data-focusable>Find Similar</button>
+          <button id="hud-btn-background" class="tv-btn is-hidden" type="button" data-focusable>Browse While Playing</button>
+          <button id="hud-btn-close" class="tv-btn" type="button" data-focusable>Back</button>
+        </div>
+
+        <!-- Remote-Friendly 0-10 Rating Strip (Red remote key jumps straight here) -->
+        <div id="hud-rating-row" class="hud-rating-row">
+          <span class="hud-rating-label">Rate:</span>
+          <div id="hud-rating-buttons" class="hud-rating-buttons">
+            <!-- 0..10 focusable buttons rendered by player.js -->
+          </div>
+        </div>
+
+        <!-- Up Next Queue Strip -->
+        <div id="hud-upnext-wrap" class="hud-upnext-wrap is-hidden">
+          <div class="hud-upnext-label">Up Next</div>
+          <div id="hud-upnext-list" class="hud-upnext-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Dedicated Floating Rating Picker for Reader Mode -->
+    <div id="reader-rating-modal" class="reader-rating-modal is-hidden">
+      <div class="reader-rating-card">
+        <div class="hud-rating-label">Rate this item (0 - 10)</div>
+        <div id="reader-rating-buttons" class="hud-rating-buttons"></div>
+        <button id="btn-reader-rating-close" class="tv-btn" type="button" data-focusable>Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hidden audio element for background music playback -->
+  <audio id="tv-audio" preload="auto"></audio>
+
+  <!-- Toast feedback -->
+  <div id="tv-toast" class="tv-toast is-hidden" role="status" aria-live="polite"></div>
+
+  <!-- Optional Tizen bridge & local build config (present only in packaged clients/tizen/.wgt) -->
+  <script>
+    if (window.location.protocol === 'file:' || typeof window.tizen !== 'undefined') {
+      ['local-config.js', 'tizen-bridge.js'].forEach(function (src) {
+        var s = document.createElement('script');
+        s.async = false;
+        s.src = src;
+        document.head.appendChild(s);
+      });
+    }
+  </script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

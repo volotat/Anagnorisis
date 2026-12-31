@@ -201,6 +201,33 @@ class UserInvite(db.Model):
     revoked = db.Column(db.Boolean, nullable=False, default=False)
 
 
+class DevicePairingCode(db.Model):
+    """Short-lived (10 min) pairing code for TV / mobile clients (like YouTube TV).
+
+    The TV holds the high-entropy ``device_code`` (only its SHA-256 digest is
+    stored here) and displays the short ``user_code`` (e.g. ``K4M-9XP``).
+    Once a signed-in user approves the code on ``/account``, a revocable
+    ``UserSession`` bearer token is minted and delivered once to the polling TV.
+    """
+    __tablename__ = 'device_pairing_codes'
+
+    id = db.Column(db.Integer, primary_key=True)
+    device_code_hash = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    user_code = db.Column(db.String(16), unique=True, nullable=False, index=True)
+    device_name = db.Column(db.String(128), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    approved_by_user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='CASCADE'),
+        nullable=True,
+    )
+    approved_at = db.Column(db.DateTime, nullable=True)
+    # Held briefly between user approval and the device's next poll, then cleared.
+    issued_token = db.Column(db.String(128), nullable=True)
+    consumed_at = db.Column(db.DateTime, nullable=True)
+
+
 # General purpose table for storing information about files and their respective ratings.
 class FilesLibrary(db.Model):
   __table_args__ = (
@@ -221,9 +248,9 @@ class FilesLibrary(db.Model):
 
 
 # Sensitive auth tables/columns excluded from CSV export so credentials,
-# live session tokens, and invite keys are never accidentally leaked into a CSV.
-_CSV_EXCLUDED_TABLES = frozenset({'user_sessions', 'user_invites'})
-_CSV_ALWAYS_EXCLUDED_COLUMNS = frozenset({'password_hash', 'token_hash'})
+# live session tokens, invite keys, and device pairing codes are never leaked.
+_CSV_EXCLUDED_TABLES = frozenset({'user_sessions', 'user_invites', 'device_pairing_codes'})
+_CSV_ALWAYS_EXCLUDED_COLUMNS = frozenset({'password_hash', 'token_hash', 'device_code_hash', 'issued_token'})
 
 def export_db_to_csv(db_session, excluded_columns=None):
     """
@@ -283,8 +310,8 @@ def import_db_from_csv(db_session, csv_data):
             
             # Collect columns that appear both in DB and CSV
             # Table object from SQLAlchemy metadata.
-            # Never allow CSV import to overwrite auth/session/invite tables.
-            if current_table_name in ('users', 'user_sessions', 'user_invites'):
+            # Never allow CSV import to overwrite auth/session/invite/pairing tables.
+            if current_table_name in ('users', 'user_sessions', 'user_invites', 'device_pairing_codes'):
                 table_columns = []
                 continue
             db_table = db.Model.metadata.tables.get(current_table_name)

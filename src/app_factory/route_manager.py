@@ -6,6 +6,7 @@ from markdown.extensions.codehilite import CodeHiliteExtension
 from pymdownx.arithmatex import ArithmatexExtension
 from .extension_manager import ExtensionManager
 from .security_manager import SecurityManager
+from src.module_ui_schema import module_title, split_nav_modules
 from src.user_context import get_allowed_module_names, get_current_user
 
 import mimetypes
@@ -65,9 +66,10 @@ class RouteManager:
         extension_names = ExtensionManager.get_extension_names(app.root_folder)
         app.extension_names = list(extension_names)
         
-        # Core pages shown first in a fixed order; auto-discovered extras go after a divider
-        CORE_PAGE_ORDER = ['files', 'images', 'music', 'text', 'videos', 'train']
-
+        # Canonical nav ordering comes from src/module_ui_schema.py:
+        #   1. Core content: files -> images -> music -> text -> videos
+        #   2. External modules (alphabetical)
+        #   3. Management tools (train)
         markdown_extensions = [
             'tables',
             ArithmatexExtension(generic=True, preview=False, smart_dollar=False),
@@ -79,20 +81,18 @@ class RouteManager:
         @app.template_filter('module_title')
         def module_title_filter(name: str) -> str:
             """Convert a module name like 'web_search' to 'WebSearch'."""
-            if '_' not in name:
-                return name[0].upper() + name[1:]
-            return ''.join(word.capitalize() for word in name.split('_'))
+            return module_title(name)
 
         @app.context_processor
         def inject_nav_pages():
             """Make user-scoped nav pages and user capabilities available in every template."""
             user = get_current_user()
             allowed_names = get_allowed_module_names(app, user, extension_names)
-            core_pages = [p for p in CORE_PAGE_ORDER if p in allowed_names]
-            extra_pages = [p for p in allowed_names if p not in CORE_PAGE_ORDER]
+            core_pages, extra_pages, tool_pages = split_nav_modules(allowed_names)
             return dict(
                 core_pages=core_pages,
                 extra_pages=extra_pages,
+                tool_pages=tool_pages,
                 current_user=user,
                 is_admin=bool(user and getattr(user, 'is_admin', False)),
                 can_write_files=bool(user and getattr(user, 'can_write_files', False)),
@@ -204,7 +204,26 @@ class RouteManager:
                     abort(403)
             return render_template('wiki.html', content=html, cfg=app.cfg, pages=extension_names, current_page='wiki')
 
-        # ---- SERVING FRONTEND ASSETS FROM MODULES FOLDER ----
+        # ---- SERVING DESKTOP WEBAPP JS FROM clients/webapp/js/ ----
+        @app.route('/webapp/js/<path:filename>')
+        @app.auth_decorator
+        def webapp_js_static(filename):
+            parts = [p for p in filename.replace('\\', '/').split('/') if p]
+            if any(p.startswith('.') for p in parts):
+                abort(403)
+            _, ext = os.path.splitext(filename.lower())
+            if ext not in ALLOWED_MODULE_ASSET_EXTS:
+                abort(403)
+            return send_from_directory(
+                os.path.join(app.root_folder, 'clients', 'webapp', 'js'),
+                filename,
+            )
+
+        # ---- SERVING LEGACY FRONTEND ASSETS FROM MODULES FOLDER ----
+        # Kept strictly for backward compatibility with third-party modules that
+        # have not migrated to declarative UI schemas yet. Top-level shared
+        # component imports (e.g. /modules/SearchBarComponent.js) fall back
+        # transparently to clients/webapp/js/components/.
         @app.route('/modules/<path:filename>')
         @app.auth_decorator
         def custom_static(filename):
@@ -215,7 +234,12 @@ class RouteManager:
             _, ext = os.path.splitext(filename.lower())
             if ext not in ALLOWED_MODULE_ASSET_EXTS:
                 abort(403)
-            return send_from_directory(os.path.join(app.root_folder, 'modules'), filename)
+            modules_root = os.path.join(app.root_folder, 'modules')
+            if len(parts) == 1 and not os.path.isfile(os.path.join(modules_root, filename)):
+                compat_dir = os.path.join(app.root_folder, 'clients', 'webapp', 'js', 'components')
+                if os.path.isfile(os.path.join(compat_dir, filename)):
+                    return send_from_directory(compat_dir, filename)
+            return send_from_directory(modules_root, filename)
 
         # ---------------- SERVING FILES FROM MNT WITH SECURITY CHECKS ----------------
         #

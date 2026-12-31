@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<link rel="stylesheet" href="/static/css/webapp_schema.css">
+
+{% if module_schema.viewer and module_schema.viewer.kind == 'image_lightbox' %}
+<link rel="stylesheet" href="/static/photoswipe/photoswipe.css">
+{% endif %}
+{% if module_schema.viewer and module_schema.viewer.kind == 'video_hls' %}
+<script src="/static/js/hls.min.js"></script>
+{% endif %}
+{% if module_schema.viewer and module_schema.viewer.kind in ('text_editor', 'markdown_reader') %}
+<link rel="stylesheet" href="/static/css/prism.min.css">
+<script src="/static/js/marked.min.js"></script>
+<script src="/static/js/purify.min.js"></script>
+{% endif %}
+{% if module_schema.page_type == 'training_dashboard' %}
+<script src="/static/js/chart.js"></script>
+<script src="/static/js/chartjs-plugin-annotation.min.js"></script>
+{% endif %}
+
+<div id="schema-module-root"></div>
+
+<script type="text/javascript">
+  window.ANAGNORISIS_MODULE_SCHEMA = {{ module_schema | tojson }};
+</script>
+<script type="module" src="/webapp/js/schema_renderer.js"></script>
+{% endblock %}

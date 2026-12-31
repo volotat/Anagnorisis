@@ -51,8 +51,8 @@ def _build_secured_app(
     config_dir = os.path.join(base_dir, "project_config")
     os.makedirs(config_dir, exist_ok=True)
 
-    templates_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "modules"))
-    static_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static"))
+    templates_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "webapp", "templates"))
+    static_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "clients", "webapp", "static"))
 
     app = Flask(__name__, template_folder=templates_dir, static_folder=static_dir)
     app.config["TESTING"] = True
@@ -802,7 +802,12 @@ class TestRouteAndFileHardening:
         from pathlib import Path
 
         repo_root = Path(__file__).resolve().parent.parent
-        modules_dir = repo_root / "modules"
+        webapp_static_dir = repo_root / "clients" / "webapp" / "static"
+        html_roots = [
+            repo_root / "clients" / "webapp" / "templates",
+            repo_root / "clients" / "tv-web",
+            repo_root / "modules",
+        ]
         html_comment_re = re.compile(r"<!--.*?-->", re.DOTALL)
         external_asset_re = re.compile(
             r'<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["\']https?://[^"\']+["\']',
@@ -815,19 +820,23 @@ class TestRouteAndFileHardening:
 
         offenders = []
         missing_static = []
-        for html_file in sorted(modules_dir.rglob("*.html")):
-            text = html_comment_re.sub("", html_file.read_text(encoding="utf-8", errors="ignore"))
-            for m in external_asset_re.finditer(text):
-                offenders.append(f"{html_file.relative_to(repo_root)}: {m.group(0)}")
-            for m in local_static_re.finditer(text):
-                rel_static = m.group(1).lstrip("/")
-                if not (repo_root / rel_static).is_file():
-                    missing_static.append(f"{html_file.relative_to(repo_root)} -> {m.group(1)}")
+        for root in html_roots:
+            if not root.is_dir():
+                continue
+            for html_file in sorted(root.rglob("*.html")):
+                text = html_comment_re.sub("", html_file.read_text(encoding="utf-8", errors="ignore"))
+                for m in external_asset_re.finditer(text):
+                    offenders.append(f"{html_file.relative_to(repo_root)}: {m.group(0)}")
+                for m in local_static_re.finditer(text):
+                    rel_static = m.group(1).lstrip("/")
+                    sub_rel = rel_static[len("static/"):]
+                    if not (webapp_static_dir / sub_rel).is_file() and not (repo_root / rel_static).is_file():
+                        missing_static.append(f"{html_file.relative_to(repo_root)} -> {m.group(1)}")
 
         assert offenders == [], f"External CDN assets found (breaks offline use): {offenders}"
         assert missing_static == [], f"Missing vendored static assets: {missing_static}"
 
-        song_panel = (modules_dir / "music" / "js" / "SongControlPanel.js").read_text(encoding="utf-8")
+        song_panel = (repo_root / "clients" / "webapp" / "js" / "components" / "SongControlPanel.js").read_text(encoding="utf-8")
         assert "dummyimage.com" not in song_panel
 
     def test_production_gunicorn_and_wsgi_factory_available(self):

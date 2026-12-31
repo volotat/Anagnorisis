@@ -5,6 +5,12 @@ from importlib import import_module
 from contextlib import contextmanager
 from flask import abort, render_template
 from src.db_models import db
+from src.module_ui_schema import (
+    discover_module_ui_schema,
+    get_module_ui_schema,
+    module_has_legacy_template,
+    order_module_names,
+)
 from src.task_manager import TaskManager
 from src.socket_events import CommonSocketEvents
 from src.user_context import get_allowed_module_names, get_current_user
@@ -74,19 +80,23 @@ class ExtensionManager:
         Registers routes immediately with a wrapper.
         Starts initialization in a SINGLE background thread to avoid import race conditions.
         """
-        extension_names = cls.get_extension_names(app.root_folder)
+        extension_names = order_module_names(cls.get_extension_names(app.root_folder), include_tools=True)
         app.extension_names = list(extension_names)
         if not hasattr(app, 'multi_user_modules'):
             app.multi_user_modules = set()
         app.extensions_initialized = False
         app.registered_modules = {}
+        app.module_ui_schemas = {}
         MODULE_STATUS = {name: False for name in extension_names}
 
-        # Filter valid extensions first
+        # Filter valid extensions first & pre-load lightweight declarative UI schemas
         valid_extensions = []
         for extension_name in extension_names:
             if os.path.exists(os.path.join(app.root_folder, 'modules', extension_name, 'serve.py')):
                 valid_extensions.append(extension_name)
+                early_schema = discover_module_ui_schema(app.root_folder, extension_name)
+                if early_schema is not None:
+                    app.module_ui_schemas[extension_name] = early_schema
 
         # 1. Register wrappers for all valid extensions
         for extension_name in valid_extensions:
@@ -98,7 +108,7 @@ class ExtensionManager:
                 if not MODULE_STATUS.get(name, False):
                     return render_template('loading.html', module_name=name)
                 else:
-                    return cls._create_real_route(name, app.cfg, extension_names)()
+                    return cls._create_real_route(app, name, app.cfg, extension_names)()
 
             # Register the URL rule immediately
             app.add_url_rule(f'/{extension_name}', f'{extension_name}_route', view_wrapper)
@@ -117,12 +127,29 @@ class ExtensionManager:
         socketio.start_background_task(sequential_initializer)
 
     @staticmethod
-    def _create_real_route(ext_name, cfg, extension_names):
-        """Returns the actual extension route function."""
+    def _create_real_route(app, ext_name, cfg, extension_names):
+        """Returns the actual extension route function.
+
+        Schema-driven modules (the default for all modern modules) render
+        ``clients/webapp/templates/module_page.html`` directly from their
+        declarative UI schema. Unmigrated legacy third-party modules that ship
+        a ``modules/<name>/page.html`` without declaring a schema continue to
+        render cleanly through ``_module_wrapper.html``.
+        """
         def extension_route():
+            explicit_schema = get_module_ui_schema(app, ext_name, require_explicit=True)
+            if explicit_schema is None and module_has_legacy_template(app.root_folder, ext_name):
+                return render_template(
+                    '_module_wrapper.html',
+                    module_template=f'{ext_name}/page.html',
+                    cfg=cfg,
+                    pages=extension_names,
+                    current_page=ext_name,
+                )
+            schema = explicit_schema or get_module_ui_schema(app, ext_name)
             return render_template(
-                '_module_wrapper.html',
-                module_template=f'{ext_name}/page.html',
+                'module_page.html',
+                module_schema=schema,
                 cfg=cfg,
                 pages=extension_names,
                 current_page=ext_name,
@@ -153,6 +180,13 @@ class ExtensionManager:
                 if getattr(module, 'SUPPORTS_MULTI_USER', False):
                     app.multi_user_modules.add(ext_name)
 
+                # Capture declarative UI schema if declared directly on serve.py
+                serve_schema = None
+                if hasattr(module, 'get_ui_schema') and callable(module.get_ui_schema):
+                    serve_schema = module.get_ui_schema()
+                elif isinstance(getattr(module, 'UI_SCHEMA', None), dict):
+                    serve_schema = module.UI_SCHEMA
+
                 # This is the heavy blocking call.
                 # We wrap it to allow it to register routes even though the app is running.
                 with ExtensionManager._allow_route_modifications(app):
@@ -161,6 +195,8 @@ class ExtensionManager:
                         instance = module.register_module(app, socketio, cfg, data_folder)
                         if instance is not None:
                             app.registered_modules[ext_name] = instance
+                            if serve_schema is None and hasattr(instance, 'get_ui_schema') and callable(instance.get_ui_schema):
+                                serve_schema = instance.get_ui_schema()
                     
                     # OLD ARCHITECTURE: Fallback for legacy modules
                     elif hasattr(module, 'init_socket_events') and callable(module.init_socket_events):
@@ -168,6 +204,9 @@ class ExtensionManager:
                     
                     else:
                         print(f"[{ext_name}] Warning: No register_module or init_socket_events found.")
+
+                if isinstance(serve_schema, dict):
+                    app.module_ui_schemas[ext_name] = serve_schema
                 
             print(f"[{ext_name}] Initialization complete.")
             MODULE_STATUS[ext_name] = True

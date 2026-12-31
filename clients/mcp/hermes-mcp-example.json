@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "anagnorisis": {
+      "command": "python3",
+      "args": ["/path/to/Anagnorisis/clients/mcp/server.py"],
+      "env": {
+        "ANAGNORISIS_SERVER_URL": "http://anagnorisis.local:5001",
+        "ANAGNORISIS_API_TOKEN": "PASTE_TOKEN_FROM_PAIRING_HERE"
+      }
+    }
+  }
+}

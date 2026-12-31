@@ -523,7 +523,7 @@ class MusicModuleServer:
             if none_durations:
                 print("Files with None duration:", none_durations)
 
-            return durations
+            return [durations.get(fp) for fp in all_files]
 
         current_user = get_current_user()
         current_uid = getattr(current_user, 'id', None)

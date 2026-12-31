@@ -1,5 +1,8 @@
-from flask import Flask
+import os
+from flask import Flask, send_from_directory
 from flask_socketio import SocketIO
+from jinja2 import ChoiceLoader, FileSystemLoader
+from werkzeug.exceptions import NotFound
 
 # Import our dedicated managers
 from .config_manager import ConfigManager
@@ -11,7 +14,25 @@ from .route_manager import RouteManager
 from .extension_manager import ExtensionManager
 from .watchdog_manager import WatchdogManager
 from .event_manager import EventManager
+from src.api_v1 import register_api_v1
 from src.user_manager import has_any_users
+
+class _AnagnorisisFlask(Flask):
+    """Flask subclass serving webapp static assets from ``clients/webapp/static/``
+    first, falling back to repo-level ``static/`` for wiki documentation images.
+    """
+
+    def send_static_file(self, filename):
+        try:
+            return super().send_static_file(filename)
+        except NotFound:
+            root_folder = getattr(self, 'root_folder', None)
+            if root_folder:
+                legacy_static = os.path.join(root_folder, 'static')
+                if os.path.isdir(legacy_static):
+                    return send_from_directory(legacy_static, filename)
+            raise
+
 
 def create_app(root_folder):
     """
@@ -37,7 +58,20 @@ def create_app(root_folder):
     cfg, user_cfg, paths = ConfigManager.setup(root_folder)
 
     # 2. Initialize Flask App & SocketIO
-    app = Flask(__name__, template_folder='../../modules', static_folder='../../static')
+    # The desktop web client lives completely under clients/webapp/ (templates + static + js).
+    # We keep a secondary Jinja FileSystemLoader on modules/ strictly as a legacy fallback
+    # for third-party modules that have not yet migrated to declarative UI schemas.
+    app = _AnagnorisisFlask(
+        __name__,
+        template_folder='../../clients/webapp/templates',
+        static_folder='../../clients/webapp/static',
+    )
+    legacy_modules_dir = os.path.join(root_folder, 'modules')
+    if os.path.isdir(legacy_modules_dir):
+        app.jinja_loader = ChoiceLoader([
+            app.jinja_loader,
+            FileSystemLoader(legacy_modules_dir),
+        ])
     app.config['SECRET_KEY'] = SecurityManager.resolve_secret_key(
         cfg.main.get('flask_secret_key')
     )
@@ -65,6 +99,7 @@ def create_app(root_folder):
     DatabaseManager.create_and_migrate(app)
     register_auth_routes(app)
     register_admin_routes(app)
+    register_api_v1(app)
     RouteManager.init_app(app)
     ExtensionManager.init_socket_events(app, socketio)
     WatchdogManager.init_watchdog(app, socketio)

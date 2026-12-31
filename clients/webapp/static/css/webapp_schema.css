@@ -1,0 +1,377 @@
+/* ============================================================================
+   Anagnorisis Webapp — Unified Styles for Schema-Driven Module Pages
+   Shared across Files, Images, Music, Text, Videos, Train, YouTube, WebSearch,
+   and any future modules built from declarative UI schemas.
+   ============================================================================ */
+
+/* ── Generic media preview cards (Files / Auto) ─────────────────────────── */
+.files-type-icon-box {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  text-align: center;
+  user-select: none;
+}
+
+.files-type-icon-box .files-ext-badge {
+  font-family: monospace;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  background: rgba(127, 127, 127, 0.16);
+  text-transform: uppercase;
+}
+
+.files-video-play-badge {
+  position: absolute;
+  bottom: 0.5rem;
+  right: 0.5rem;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  border-radius: 999px;
+  width: 2rem;
+  height: 2rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.files-text-snippet {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: break-word;
+  white-space: pre-wrap;
+  font-family: 'Courier New', monospace;
+  font-size: 0.78rem;
+  line-height: 1.4em;
+  padding: 0.35rem;
+  text-align: left;
+}
+
+.schema-card-title {
+  font-weight: 600;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.schema-card-path {
+  font-size: 0.75rem;
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.schema-card-author {
+  font-size: 0.8rem;
+  opacity: 0.75;
+  margin-top: 0.15rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── YouTube-style thumbnail cards ──────────────────────────────────────── */
+.yt-card {
+  cursor: pointer;
+  position: relative;
+  border-radius: 6px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.yt-card-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+  background: #222;
+}
+
+.yt-card-duration {
+  position: absolute;
+  bottom: 4px;
+  right: 6px;
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  font-size: 0.75rem;
+  padding: 1px 5px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+/* ── Article list layout (WebSearch & reading modules) ──────────────────── */
+.ws-card {
+  display: flex;
+  flex-direction: row;
+  border: 1px solid var(--bulma-border-color, #dbdbdb);
+  border-radius: 6px;
+  padding: 1rem 1.25rem;
+  margin-bottom: 0.75rem;
+  transition: box-shadow 0.15s;
+  align-items: flex-start;
+  gap: 1rem;
+}
+
+.ws-card:hover {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.ws-card-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.ws-card-title {
+  font-weight: 600;
+  font-size: 1.05rem;
+  margin-bottom: 0.25rem;
+}
+
+.ws-card-title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.ws-card-title a:hover {
+  text-decoration: underline;
+}
+
+.ws-card-url {
+  font-size: 0.8rem;
+  color: #888;
+  margin-bottom: 0.35rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-card-preview {
+  font-size: 0.88rem;
+  opacity: 0.85;
+  max-height: 4.5em;
+  overflow: hidden;
+  line-height: 1.5em;
+  word-break: break-word;
+}
+
+.ws-card-rating {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+/* ── PhotoSwipe lightbox caption ────────────────────────────────────────── */
+.pswp__custom-caption {
+  background: rgba(28, 27, 31, 0.75);
+  font-size: 16px;
+  color: #fff;
+  width: calc(100% - 32px);
+  max-width: 400px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+}
+
+.hidden-caption-content {
+  display: none;
+}
+
+/* ── Video HLS modal ────────────────────────────────────────────────────── */
+#video-modal .video-nav {
+  position: absolute;
+  top: 0;
+  bottom: 4rem;
+  width: 12%;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+#video-modal .video-nav.is-prev { left: 0; }
+#video-modal .video-nav.is-next { right: 0; }
+
+#video-modal .video-nav:hover,
+#video-modal .video-nav:focus-visible { opacity: 1; }
+
+#video-modal .video-nav[disabled] { visibility: hidden; }
+
+#video-modal .video-nav span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 5rem;
+  height: 5rem;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.5);
+  font-size: 2.5rem;
+}
+
+@media (hover: none) {
+  #video-modal .video-nav { opacity: 0.5; }
+}
+
+#video_modal_rating {
+  position: fixed;
+  left: 50%;
+  bottom: 1rem;
+  transform: translateX(-50%);
+  z-index: 41;
+  white-space: nowrap;
+}
+
+#video_modal_rating > span { position: relative; }
+#video_modal_rating > span > span:first-child {
+  position: absolute;
+  right: 100%;
+  margin-right: 0.25rem;
+}
+
+/* ── YouTube stream player modal ────────────────────────────────────────── */
+#yt-player-modal .modal-content {
+  width: 98vw;
+  max-width: 1920px;
+  max-height: 98vh;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  padding: 0;
+}
+
+#yt-modal-video {
+  width: 100%;
+  height: calc(98vh - 115px);
+  max-height: calc(98vh - 115px);
+  background: #000;
+  display: block;
+}
+
+#yt-modal-info {
+  width: 100%;
+  padding: 0.4rem 0.75rem 0.5rem;
+  color: #ccc;
+  flex-shrink: 0;
+}
+
+#yt-modal-error {
+  display: none;
+  width: 100%;
+  margin-top: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: #2a1a1a;
+  border-left: 3px solid #e74c3c;
+  border-radius: 4px;
+  color: #f0a0a0;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+#yt-modal-title { font-size: 1.1rem; font-weight: 600; color: #fff; }
+#yt-modal-author { font-size: 0.85rem; color: #aaa; margin-top: 0.15rem; }
+#yt-modal-rating-container { margin-top: 0.4rem; }
+
+/* ── Music persistent audio deck & slide-out playlist ───────────────────── */
+.song-control-panel {
+  border-top: 2px solid var(--bulma-border-weak);
+  box-shadow: 0px -10px 160px 20px rgba(0, 0, 0, 0.15);
+  height: 150px;
+}
+
+.playlist-panel {
+  position: fixed;
+  top: 60px;
+  right: 0;
+  width: 0;
+  padding: 0;
+  height: calc(100vh - 215px);
+  transition: width 0.3s ease-in-out;
+  background: var(--bulma-scheme-main);
+  border-bottom-right-radius: 0;
+  border-top-right-radius: 0;
+  z-index: 999;
+}
+
+.toggle-playlist-btn {
+  position: absolute;
+  left: -39px;
+  height: 100px;
+  width: 40px;
+  top: 50%;
+  transform: translateY(-50%);
+  border-radius: 40% 0% 0% 40%;
+  border-right-width: 0;
+  box-shadow: none;
+}
+
+#playlist_content {
+  overflow-y: scroll;
+  height: calc(100% - 60px);
+}
+
+.prevent-select {
+  -webkit-user-select: none;
+  -ms-user-select: none;
+  user-select: none;
+}
+
+/* ── Text viewer / editor modal ─────────────────────────────────────────── */
+#text_content_markdown ul:has(input[type="checkbox"]),
+#text_content_markdown li:has(input[type="checkbox"]) {
+  list-style: none;
+  padding-left: 1rem;
+}
+
+#text_file_modal_title .scrolling-title {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+#text_file_modal_title:hover .scrolling-title {
+  animation: schema-scroll-title 6s linear infinite;
+}
+
+@keyframes schema-scroll-title {
+  0%   { transform: translateX(0); }
+  10%  { transform: translateX(0); }
+  90%  { transform: translateX(calc(-100% + 200px)); }
+  100% { transform: translateX(calc(-100% + 200px)); }
+}
+
+/* ── File upload dropzone (e.g. cookies.txt) ────────────────────────────── */
+.schema-upload-drop {
+  border: 2px dashed #ccc;
+  border-radius: 8px;
+  padding: 2rem 1rem;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+.schema-upload-drop.drag-over {
+  border-color: #3273dc;
+  background: rgba(50, 115, 220, 0.06);
+}

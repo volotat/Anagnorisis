@@ -113,6 +113,8 @@ COPY app.py config.yaml README.md ./
 COPY src/ ./src/
 COPY modules/ ./modules/
 COPY static/ ./static/
+COPY clients/webapp/ ./clients/webapp/
+COPY clients/tv-web/ ./clients/tv-web/
 COPY wiki/ ./wiki/
 COPY anagnorisis_core/ ./anagnorisis_core/
 

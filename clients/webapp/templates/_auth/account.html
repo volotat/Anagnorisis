@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section">
+  <div class="container" style="max-width: 720px;">
+    <h1 class="title is-4">Account Settings</h1>
+
+    {% if error %}
+    <div class="notification is-danger is-light">{{ error }}</div>
+    {% endif %}
+    {% if success %}
+    <div class="notification is-success is-light">{{ success }}</div>
+    {% endif %}
+
+    <div class="box">
+      <h2 class="title is-5">Profile</h2>
+      <p class="mb-3">
+        <strong>Username:</strong> <code>{{ user.username }}</code>
+        &nbsp;
+        <span class="tag {% if user.is_admin %}is-warning{% else %}is-info is-light{% endif %}">
+          {{ 'Admin' if user.is_admin else 'User (Read-only on files)' }}
+        </span>
+      </p>
+      <p class="is-size-7 has-text-grey mb-4">
+        Personal data folder: <code>project_config/users/{{ user.username }}/</code>
+      </p>
+
+      <form method="post" action="/account">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="action" value="profile">
+        <div class="field">
+          <label class="label is-small" for="display_name">Display Name</label>
+          <div class="control">
+            <input class="input" id="display_name" name="display_name" type="text"
+                   value="{{ user.display_name or user.username }}" maxlength="128">
+          </div>
+        </div>
+        <button class="button is-primary is-small" type="submit">Save Display Name</button>
+      </form>
+    </div>
+
+    <div class="box">
+      <h2 class="title is-5">Change Password</h2>
+      <form method="post" action="/account">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="action" value="password">
+
+        <div class="field">
+          <label class="label is-small" for="current_password">Current Password</label>
+          <div class="control">
+            <input class="input" id="current_password" name="current_password" type="password"
+                   required autocomplete="current-password">
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label is-small" for="new_password">New Password</label>
+          <div class="control">
+            <input class="input" id="new_password" name="new_password" type="password"
+                   minlength="8" required autocomplete="new-password"
+                   placeholder="At least 8 characters">
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label is-small" for="confirm_password">Confirm New Password</label>
+          <div class="control">
+            <input class="input" id="confirm_password" name="confirm_password" type="password"
+                   minlength="8" required autocomplete="new-password">
+          </div>
+        </div>
+
+        <button class="button is-warning is-small" type="submit">Update Password</button>
+      </form>
+    </div>
+
+    <div class="box" id="pair-device">
+      <h2 class="title is-5">Pair a TV or Device</h2>
+      <p class="is-size-7 has-text-grey mb-3">
+        Enter the 6-character code displayed on your Samsung TV or mobile app to sign it in as
+        <strong>{{ user.username }}</strong> without typing your password on the remote.
+        You can also open <a href="/tv/">TV Mode</a> directly in this browser.
+      </p>
+      <form method="post" action="/account">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="action" value="pair_device">
+        <div class="field has-addons">
+          <div class="control is-expanded">
+            <input class="input is-family-monospace" name="pair_code" type="text"
+                   placeholder="e.g. K4M-9XP" maxlength="10" required
+                   value="{{ prefill_pair_code or '' }}"
+                   style="text-transform: uppercase; letter-spacing: 0.12em;">
+          </div>
+          <div class="control">
+            <button class="button is-info" type="submit">Approve Device</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <div class="box">
+      <h2 class="title is-5">Active Sessions &amp; Paired Devices</h2>
+      {% if active_sessions %}
+      <table class="table is-fullwidth is-narrow is-size-7">
+        <thead>
+          <tr>
+            <th>Device / Browser</th>
+            <th>Last Active (UTC)</th>
+            <th>Expires</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in active_sessions %}
+          <tr>
+            <td>
+              {{ s.user_agent or 'Unknown client' }}
+              {% if current_token_hash and s.token_hash == current_token_hash %}
+                <span class="tag is-success is-light is-small ml-1">This browser</span>
+              {% endif %}
+            </td>
+            <td>{{ s.last_seen_at.strftime('%Y-%m-%d %H:%M') if s.last_seen_at else '-' }}</td>
+            <td>{{ s.expires_at.strftime('%Y-%m-%d') if s.expires_at else '-' }}</td>
+            <td class="has-text-right">
+              {% if not (current_token_hash and s.token_hash == current_token_hash) %}
+              <form method="post" action="/account" style="display:inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="action" value="revoke_session">
+                <input type="hidden" name="session_id" value="{{ s.id }}">
+                <button class="button is-danger is-outlined is-small" type="submit">Revoke</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="is-size-7 has-text-grey">No active sessions.</p>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}

@@ -16,6 +16,7 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from sqlalchemy import text as sql_text
 
 from src.db_models import (
+    DevicePairingCode,
     User,
     UserFolderPermission,
     UserInvite,
@@ -44,11 +45,17 @@ _PASSWORD_HASHER = PasswordHasher()
 
 MIN_PASSWORD_LENGTH = 8
 DEFAULT_SESSION_TTL_DAYS = 14
+DEFAULT_DEVICE_SESSION_TTL_DAYS = 90
 DEFAULT_INVITE_TTL_HOURS = 24
+DEFAULT_DEVICE_PAIRING_TTL_MINUTES = 10
 _LAST_SEEN_TOUCH_INTERVAL = timedelta(minutes=5)
+
+# Unambiguous uppercase alphabet for TV pairing codes (no 0/O, 1/I/L).
+_PAIRING_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
 
 _SETUP_LOCK = threading.Lock()
 _INVITE_LOCK = threading.Lock()
+_PAIRING_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -258,10 +265,11 @@ def delete_user(user_id: int) -> None:
     # Detach invite audit links explicitly (SQLite may not enforce ON DELETE SET NULL)
     UserInvite.query.filter_by(created_by_user_id=user.id).update({'created_by_user_id': None})
     UserInvite.query.filter_by(used_by_user_id=user.id).update({'used_by_user_id': None})
+    DevicePairingCode.query.filter_by(approved_by_user_id=user.id).delete()
 
     # Remove per-user rows from any library table carrying a user_id column
     for table_name, table in db.Model.metadata.tables.items():
-        if table_name in ('users', 'user_sessions', 'user_invites', 'user_folder_permissions', 'user_module_permissions'):
+        if table_name in ('users', 'user_sessions', 'user_invites', 'device_pairing_codes', 'user_folder_permissions', 'user_module_permissions'):
             continue
         if 'user_id' in table.c:
             db.session.execute(table.delete().where(table.c.user_id == user.id))
@@ -468,6 +476,160 @@ def revoke_all_user_sessions(user_id: int, *, except_raw_token: Optional[str] = 
         q = q.filter(UserSession.token_hash != keep_hash)
     q.delete(synchronize_session=False)
     db.session.commit()
+
+
+def list_user_sessions(user_id: int) -> list[UserSession]:
+    """Return active (unexpired) sessions for *user_id*, newest first."""
+    now = datetime.utcnow()
+    return (
+        UserSession.query
+        .filter(
+            UserSession.user_id == int(user_id),
+            UserSession.expires_at > now,
+        )
+        .order_by(UserSession.last_seen_at.desc())
+        .all()
+    )
+
+
+def revoke_session_by_id(user_id: int, session_id: int) -> bool:
+    """Revoke a specific session owned by *user_id* (used on /account)."""
+    deleted = (
+        UserSession.query
+        .filter_by(id=int(session_id), user_id=int(user_id))
+        .delete()
+    )
+    db.session.commit()
+    return bool(deleted)
+
+
+# ---------------------------------------------------------------------------
+# TV / Device Code Pairing (YouTube-TV style 6-char code approval)
+# ---------------------------------------------------------------------------
+
+def format_user_code(raw_code: str) -> str:
+    """Format a 6-character code like ``K4M9XP`` as ``K4M-9XP`` for TV display."""
+    cleaned = normalize_user_code(raw_code)
+    if len(cleaned) == 6:
+        return f"{cleaned[:3]}-{cleaned[3:]}"
+    return cleaned
+
+
+def normalize_user_code(raw_code: str) -> str:
+    """Strip spaces/hyphens and uppercase a user-entered pairing code."""
+    if not isinstance(raw_code, str):
+        return ''
+    return ''.join(ch for ch in raw_code.upper() if ch.isalnum())
+
+
+def _prune_expired_pairings() -> None:
+    now = datetime.utcnow()
+    DevicePairingCode.query.filter(
+        (DevicePairingCode.expires_at <= now) | (DevicePairingCode.consumed_at.isnot(None))
+    ).delete(synchronize_session=False)
+
+
+def start_device_pairing(
+    device_name: Optional[str] = None,
+    *,
+    ttl_minutes: int = DEFAULT_DEVICE_PAIRING_TTL_MINUTES,
+) -> tuple[DevicePairingCode, str]:
+    """Create a pending device pairing code and return ``(row, raw_device_code)``.
+
+    The TV keeps ``raw_device_code`` privately for polling and displays
+    ``format_user_code(row.user_code)`` on screen.
+    """
+    clean_name = (device_name or 'TV / External Client').strip()[:128] or 'TV / External Client'
+    now = datetime.utcnow()
+
+    with _PAIRING_LOCK:
+        _prune_expired_pairings()
+        user_code = None
+        for _ in range(20):
+            candidate = ''.join(secrets.choice(_PAIRING_ALPHABET) for _ in range(6))
+            if DevicePairingCode.query.filter_by(user_code=candidate).first() is None:
+                user_code = candidate
+                break
+        if user_code is None:
+            raise UserError("Could not allocate a pairing code; please try again.")
+
+        raw_device_code = secrets.token_urlsafe(32)
+        row = DevicePairingCode(
+            device_code_hash=hash_session_token(raw_device_code),
+            user_code=user_code,
+            device_name=clean_name,
+            created_at=now,
+            expires_at=now + timedelta(minutes=ttl_minutes),
+        )
+        db.session.add(row)
+        db.session.commit()
+        return row, raw_device_code
+
+
+def approve_device_pairing(
+    user: User,
+    raw_user_code: str,
+    *,
+    ttl_days: int = DEFAULT_DEVICE_SESSION_TTL_DAYS,
+) -> DevicePairingCode:
+    """Approve a pending TV/device pairing code on behalf of *user*."""
+    code = normalize_user_code(raw_user_code)
+    if len(code) != 6:
+        raise UserError("Please enter the 6-character pairing code shown on your device.")
+
+    now = datetime.utcnow()
+    with _PAIRING_LOCK:
+        row = DevicePairingCode.query.filter_by(user_code=code).first()
+        if row is None or row.expires_at <= now or row.consumed_at is not None:
+            raise UserError("Pairing code is invalid or expired. Request a new code on your device.")
+        if row.approved_at is not None:
+            raise UserError("This pairing code has already been approved.")
+
+        label = row.device_name or 'Paired Device'
+        token = create_session(
+            user,
+            user_agent=f"Paired Device: {label}",
+            ttl_days=ttl_days,
+        )
+        row.approved_by_user_id = user.id
+        row.approved_at = now
+        row.issued_token = token
+        db.session.commit()
+        return row
+
+
+def poll_device_pairing(raw_device_code: Optional[str]) -> tuple[str, Optional[str], Optional[User]]:
+    """Poll pairing status using the device's secret ``device_code``.
+
+    Returns ``(status, bearer_token, user)`` where status is one of:
+    ``'pending'``, ``'approved'``, or ``'expired'``.
+    On ``'approved'``, the token is cleared from the pairing table immediately so
+    it can only be retrieved once.
+    """
+    if not raw_device_code or not isinstance(raw_device_code, str):
+        return ('expired', None, None)
+
+    code_hash = hash_session_token(raw_device_code.strip())
+    now = datetime.utcnow()
+
+    with _PAIRING_LOCK:
+        row = DevicePairingCode.query.filter_by(device_code_hash=code_hash).first()
+        if row is None or row.expires_at <= now or row.consumed_at is not None:
+            return ('expired', None, None)
+        if row.approved_at is None or not row.issued_token:
+            return ('pending', None, None)
+
+        token = row.issued_token
+        user = db.session.get(User, row.approved_by_user_id) if row.approved_by_user_id else None
+        row.issued_token = None
+        row.consumed_at = now
+        db.session.commit()
+
+        if user is None or not user.is_active:
+            revoke_session(token)
+            return ('expired', None, None)
+
+        return ('approved', token, user)
 
 
 def purge_expired_sessions() -> int:

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<widget xmlns="http://www.w3.org/ns/widgets"
+        xmlns:tizen="http://tizen.org/ns/widgets"
+        id="http://volotat.github.io/AnagnorisisTV"
+        version="0.5.1"
+        viewmodes="maximized">
+    <tizen:application id="AnagTV0001.AnagnorisisTV"
+                       package="AnagTV0001"
+                       required_version="5.5"/>
+    <content src="index.html"/>
+    <feature name="http://tizen.org/feature/screen.size.all"/>
+    <icon src="icon.png"/>
+    <name>Anagnorisis</name>
+    <description>Local semantic search, personal recommendations, and media consumption for your Anagnorisis home server.</description>
+    <author href="https://github.com/volotat/Anagnorisis">volotat</author>
+
+    <!-- Allow connecting to your LAN Anagnorisis server (hostname or LAN IP) -->
+    <access origin="*" subdomains="true"/>
+    <tizen:allow-navigation href="*"/>
+
+    <!-- Enable 4K HTML5 playback & HTTP LAN server fetches on modern Tizen TVs -->
+    <tizen:metadata key="http://samsung.com/tv/metadata/allow.mixedcontent" value="true"/>
+    <tizen:metadata key="http://samsung.com/tv/metadata/html5.4k.support" value="true"/>
+
+    <!-- Samsung TV remote keys, networking, and playback privileges -->
+    <tizen:privilege name="http://tizen.org/privilege/internet"/>
+    <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+    <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
+    <tizen:privilege name="http://developer.samsung.com/privilege/productinfo"/>
+
+    <tizen:profile name="tv-samsung"/>
+    <tizen:setting screen-orientation="landscape"
+                   context-menu="enable"
+                   background-support="disable"
+                   encryption="disable"
+                   install-location="auto"
+                   hwkey-event="enable"/>
+</widget>

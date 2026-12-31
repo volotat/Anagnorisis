@@ -4,7 +4,7 @@ import secrets
 from functools import wraps
 from urllib.parse import unquote, urlsplit
 
-from flask import Response, abort, redirect, request, session, url_for
+from flask import Response, abort, g, redirect, request, session, url_for
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_login import LoginManager
@@ -143,7 +143,7 @@ def _wants_html_redirect() -> bool:
     """True when an unauthenticated HTTP request should redirect to /login or /setup."""
     if request.method != 'GET':
         return False
-    if request.path.startswith(('/files/', '/youtube_files/', '/api/', '/socket.io')):
+    if request.path.startswith(('/files/', '/youtube_files/', '/youtube_stream/', '/stream/', '/api/', '/socket.io')):
         return False
     if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
         return False
@@ -151,6 +151,35 @@ def _wants_html_redirect() -> bool:
     if 'application/json' in accept and 'text/html' not in accept:
         return False
     return True
+
+
+# Read-only media/streaming endpoints where <video>/<audio>/<img>/Tizen AVPlay
+# cannot attach custom Authorization headers and therefore pass ?api_key=<token>.
+_MEDIA_API_KEY_PREFIXES = (
+    '/api/v1/media/',
+    '/files/',
+    '/stream/',
+    '/youtube_stream/',
+    '/youtube_files/',
+)
+
+# Public /api/v1/ routes reachable without authentication (discovery + auth).
+_PUBLIC_API_V1_PATHS = frozenset({
+    '/api/v1/ping',
+    '/api/v1/auth/login',
+    '/api/v1/auth/device/start',
+    '/api/v1/auth/device/poll',
+})
+
+# Paths where cross-origin TV/mobile clients (including Tizen file:// origin)
+# may send Bearer-authenticated API or media requests (never cookies).
+_CORS_API_PREFIXES = (
+    '/api/v1/',
+    '/files/',
+    '/stream/',
+    '/youtube_stream/',
+    '/youtube_files/',
+)
 
 
 # ---------------------------------------------------------------------------
@@ -402,10 +431,40 @@ class SecurityManager:
         login_manager.session_protection = 'basic'
 
         def resolve_request_user():
-            """Resolve the active User from the server-side DB session token in the cookie."""
+            """Resolve the active User from Bearer token, read-only media api_key,
+            or the server-side DB session token stored in the Flask cookie.
+            """
+            # 1. Stateless Authorization: Bearer <token> (TV, mobile, API clients)
+            auth_hdr = request.headers.get('Authorization', '')
+            if auth_hdr.startswith('Bearer '):
+                bearer = auth_hdr[7:].strip()
+                user = resolve_session(bearer)
+                if user is not None:
+                    g._anag_auth_method = 'bearer'
+                    g._anag_raw_token = bearer
+                    set_request_user(user)
+                    return user
+                return None
+
+            # 2. Query-string ?api_key=<token> ONLY on read-only media/stream GET/HEAD
+            #    endpoints (required by <video>, <audio>, <img>, and Tizen AVPlay).
+            if request.method in ('GET', 'HEAD') and request.path.startswith(_MEDIA_API_KEY_PREFIXES):
+                api_key = request.args.get('api_key', '').strip()
+                if api_key:
+                    user = resolve_session(api_key)
+                    if user is not None:
+                        g._anag_auth_method = 'api_key'
+                        g._anag_raw_token = api_key
+                        set_request_user(user)
+                        return user
+                    return None
+
+            # 3. Standard browser session cookie (desktop web UI & browser /tv)
             raw_token = session.get(SESSION_TOKEN_KEY)
             user = resolve_session(raw_token)
             if user is not None:
+                g._anag_auth_method = 'cookie'
+                g._anag_raw_token = raw_token
                 set_request_user(user)
             return user
 
@@ -478,13 +537,29 @@ class SecurityManager:
         app.auth_active = True
         app.is_request_authenticated = is_request_authenticated
         app.resolve_request_user = resolve_request_user
+        app.socketio_handlers = {}
 
-        # ---- HTTP SECURITY HEADERS ----
+        # ---- HTTP SECURITY HEADERS (+ SCOPED BEARER-ONLY CORS FOR /api/v1 & MEDIA) ----
         @app.after_request
         def add_security_headers(response):
             response.headers.setdefault('X-Content-Type-Options', 'nosniff')
             response.headers.setdefault('X-Frame-Options', 'DENY')
             response.headers.setdefault('Referrer-Policy', 'same-origin')
+
+            # Cross-origin TV (.wgt file://) and mobile clients talk to /api/v1/*
+            # and read-only media routes using Bearer tokens / api_key (never
+            # cookies, so Access-Control-Allow-Credentials is intentionally omitted).
+            if request.path.startswith(_CORS_API_PREFIXES):
+                response.headers['Access-Control-Allow-Origin'] = '*'
+                response.headers['Access-Control-Allow-Headers'] = (
+                    'Authorization, Content-Type, X-CSRFToken, Range'
+                )
+                response.headers['Access-Control-Allow-Methods'] = (
+                    'GET, POST, DELETE, OPTIONS, HEAD'
+                )
+                response.headers['Access-Control-Expose-Headers'] = (
+                    'Content-Range, Accept-Ranges, Content-Length'
+                )
             return response
 
         # ---- HTTP BEFORE-REQUEST PATH TRAVERSAL GUARD ----
@@ -518,8 +593,21 @@ class SecurityManager:
         def before_request_auth():
             path = request.path
 
+            # CORS preflight requests for /api/v1/* and media endpoints carry no auth.
+            if request.method == 'OPTIONS' and path.startswith(_CORS_API_PREFIXES):
+                return Response('', status=204)
+
             # Static assets (CSS/JS/logo/themes) are required to render /login and /setup.
             if path.startswith('/static/'):
+                return None
+
+            # Public health/discovery ping for TV & mobile setup screens (no private data).
+            if path == '/api/v1/ping':
+                return None
+
+            # Shared TV frontend shell (/tv) — static HTML/JS/CSS only; all library
+            # data still requires authentication via /api/v1/*.
+            if path == '/tv' or path.startswith('/tv/'):
                 return None
 
             # Loopback-only operational status endpoint used by local health
@@ -546,8 +634,9 @@ class SecurityManager:
             if path == '/setup':
                 return redirect('/login')
 
-            # Unauthenticated visitors may only reach /login and single-use /invite/<token> links.
-            if path == '/login' or path.startswith('/invite/'):
+            # Unauthenticated visitors may reach /login, single-use /invite/<token>
+            # links, and public /api/v1/ auth & device-pairing endpoints.
+            if path == '/login' or path.startswith('/invite/') or path in _PUBLIC_API_V1_PATHS:
                 return None
 
             user = resolve_request_user()
@@ -629,6 +718,11 @@ class SecurityManager:
 
                 if message == 'disconnect':
                     return base_decorator(handler)
+
+                # Expose the underlying handler on app so /api/v1/ can call
+                # external modules (e.g. YouTube, WebSearch) dynamically inside
+                # an authenticated HTTP request without duplicating module logic.
+                app.socketio_handlers[message] = handler
 
                 @wraps(handler)
                 def guarded_event(*args, **kwargs):

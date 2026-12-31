@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anagnorisis-mcp"
+version = "0.1.0"
+description = "Draft Model Context Protocol (MCP) client connecting personal AI agents (Hermes, Claude, Antigravity) to a self-hosted Anagnorisis server."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+anagnorisis-mcp = "server:main"
+
+[tool.setuptools]
+py-modules = ["server"]

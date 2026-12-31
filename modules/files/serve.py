@@ -293,7 +293,9 @@ class FilesModuleServer:
             else None
         )
 
-        media_type_filter = str(data.get('media_type_filter', 'all') or 'all').strip().lower()
+        media_type_filter = str(
+            data.get('media_type_filter') or data.get('media_type') or 'all'
+        ).strip().lower()
         if media_type_filter not in VALID_MEDIA_TYPE_FILTERS:
             media_type_filter = 'all'
 
