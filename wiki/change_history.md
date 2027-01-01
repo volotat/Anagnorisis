@@ -1,5 +1,15 @@
 # Change History
 
+### Version 0.5.2 (02.01.2027)
+
+*  **Audio Embeddings:**
+    *   Tracks longer than 30 seconds are no longer embedded from only their opening 30 seconds (which often captured intros or silence). Instead, 5 evenly-spaced 6-second clips across the full recording (skipping intro and outro margins) are joined with 100 ms equal-power crossfades into one 30-second waveform (`embedder.audio_segments` and `embedder.audio_crossfade_ms` in `config.yaml`).
+*  **Video Embeddings:**
+    *   Video content embeddings now fuse both the 16 evenly-spaced visual frames and the video's sampled soundtrack (using the same 5 × 6s crossfaded window, configurable via `embedder.video_include_audio`) into one embedding instead of dropping the audio track.
+    *   Versioned the audio and video content cache keys separately so only audio and video files re-index while cached image and text embeddings stay intact.
+*  **Query Parity:**
+    *   Unified input caps and media preprocessing (`_apply_input_caps` and `_MediaPreprocessor`) between the GPU indexing worker and the CPU `QueryEmbedder` (building on #23), so on-demand "Find Similar" queries for images, audio, and videos rescale and sample identically on CPU and GPU without double-decoding images or OOMing on large videos.
+
 ### Version 0.5.1 (01.01.2027)
 
 This release opens Anagnorisis up to multiple front-ends—starting with a dedicated TV interface and an early AI agent client—backed by a versioned REST API and shared module UI definitions.

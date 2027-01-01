@@ -67,9 +67,17 @@ embedder: # The single model that embeds everything — text, images, audio and 
   # for the extra visual tokens. Part of the embedder's fingerprint, since it
   # changes the vector.
   video_frame_max_size: 512
-  # The model truncates audio at 30s regardless (Whisper's window), so decoding
-  # more than this is pure waste. Raising it changes nothing but the cost.
+  # Fuse the video's sampled soundtrack (same 5 x 6s crossfaded window as audio)
+  # together with its sampled frames in one forward pass. Silent videos still
+  # embed visual frames cleanly.
+  video_include_audio: true
+  # The model's Whisper audio tower processes up to 30s per call. Tracks longer
+  # than audio_seconds are sampled as evenly-spaced segments across the full
+  # recording (default 5 x 6s) and joined with short equal-power crossfades so
+  # songs are represented by the whole track rather than only their opening 30s.
   audio_seconds: 30
+  audio_segments: 5
+  audio_crossfade_ms: 100
   idle_timeout_seconds: 120 # Unload the model after this long without use, to free VRAM
 cache: # The two-tier cache under everything: embeddings, descriptions, listings.
   # Share of this process's memory limit that all caches together may hold in

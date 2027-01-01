@@ -32,7 +32,7 @@ from anagnorisis_core.models.embedder import cosine_similarity, get_omni_embedde
 # The cache contract lives in the core, because the embedding proxy reads this
 # cache too and the key formula must have exactly one definition.
 from anagnorisis_core.search.content_cache import (  # noqa: F401  (re-exported)
-    CACHE_PREFIX, CONTENT_ALGORITHM_VERSION, embedding_cache_key,
+    CACHE_PREFIX, CONTENT_ALGORITHM_VERSION, content_algorithm_version, embedding_cache_key,
 )
 
 # Hashing a whole film to tell it apart from other films is not worth the I/O,
@@ -150,7 +150,9 @@ class ContentSearch:
         self.embedder.initiate(models_folder)
 
     def make_embedding_cache_key(self, file_path: str) -> str:
-        return embedding_cache_key(file_path, self.model_hash, CONTENT_ALGORITHM_VERSION)
+        return embedding_cache_key(
+            file_path, self.model_hash, content_algorithm_version(self.media_type.name)
+        )
 
     # ---- file facts ---------------------------------------------------
 

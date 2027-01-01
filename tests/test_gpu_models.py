@@ -150,12 +150,24 @@ class TestOmniEmbedderGPU:
                 "semantic search would silently rank results inaccurately."
             )
 
-            # In default 'omni' query_modality, searching by image file on CPU must also work
+            # In default 'omni' query_modality, searching by image, audio, or video
+            # on CPU must produce vectors in the exact same space as the GPU worker.
             if cpu_query.modality != 'text':
-                cpu_img_vec = cpu_query.embed_query_file(SAMPLE_IMAGE_CAT)
-                assert cpu_img_vec is not None
-                assert cpu_img_vec.shape == (expected_dim,)
-                assert np.isfinite(cpu_img_vec).all()
+                for label, sample_path in (
+                    ('image', SAMPLE_IMAGE_CAT),
+                    ('audio', SAMPLE_DESC_AUDIO),
+                    ('video', SAMPLE_DESC_VIDEO),
+                ):
+                    gpu_media_vec = emb.embed_query(sample_path)
+                    cpu_media_vec = cpu_query.embed_query_file(sample_path)
+                    assert cpu_media_vec is not None, f"CPU QueryEmbedder returned None for {label}"
+                    assert cpu_media_vec.shape == (expected_dim,)
+                    assert np.isfinite(cpu_media_vec).all()
+                    media_sim = _cosine_similarity(gpu_media_vec, cpu_media_vec)
+                    assert media_sim > 0.99, (
+                        f"CPU QueryEmbedder diverged from GPU worker on {label} "
+                        f"(cosine={media_sim:.4f})"
+                    )
         finally:
             cpu_query.unload()
             QueryEmbedder._instance = None

@@ -68,6 +68,12 @@ embedder: # The single model that embeds everything — text, images, audio and 
   # it decode the entire file into memory first, which OOMs on small clips.
   video_frames: 16 # Evenly spaced frames per video (the model accepts up to 32)
   video_frame_max_size: 512 # Longest side of each sampled frame, in pixels
+  video_include_audio: true # Fuse sampled soundtrack + frames into video embeddings
+  # Audio longer than 30s is sampled as 5 evenly-spaced 6s clips stitched with
+  # 100 ms crossfades so embeddings cover the whole track instead of just the intro.
+  audio_seconds: 30
+  audio_segments: 5
+  audio_crossfade_ms: 100
   idle_timeout_seconds: 120 # Unload the model after this long without use, to free VRAM
 omni: # The descriptor: writes the natural-language description of a file.
   # That description is what metadata search indexes, what the evaluator rates

@@ -14,6 +14,21 @@ the contract it shares with the proxy lives in the core.
 # ignored rather than misread.
 CONTENT_ALGORITHM_VERSION = "content-v1.0"
 
+# Per-media-type version overrides when only one modality's preprocessing
+# changes (so audio/video re-indexing does not unnecessarily invalidate cached
+# image or text embeddings).
+MEDIA_ALGORITHM_VERSIONS: dict[str, str] = {
+    'audio': 'content-v1.1-audio-5x6s',
+    'videos': 'content-v1.1-video-av',
+}
+
+
+def content_algorithm_version(media_type: str | None = None) -> str:
+    """Return the content cache version tag for *media_type*."""
+    if media_type and media_type in MEDIA_ALGORITHM_VERSIONS:
+        return MEDIA_ALGORITHM_VERSIONS[media_type]
+    return CONTENT_ALGORITHM_VERSION
+
 # Sub-directory of the cache holding content embeddings. One namespace for all
 # media types — the model is the same, and the key already carries its hash.
 CACHE_PREFIX = "content"

@@ -225,160 +225,128 @@ def _cap_visual_pixels(model, max_side: int = 512) -> None:
                 pass
 
 
-def cosine_similarity(embeddings, query_embedding) -> List[float]:
-    """Cosine similarity of each row against the query.
+def _visual_max_side(cfg) -> int:
+    """Long side, in pixels, that any image or video frame is reduced to first."""
+    return int(getattr(cfg.embedder, 'video_frame_max_size', 512) or 512)
 
-    Deliberately a plain function rather than a method on the embedder: it is
-    pure arithmetic, and routing it through the GPU worker would wake the model
-    just to do a matrix multiply — on the search path, of all places.
+
+def _apply_input_caps(model, cfg, *, include_media: bool = True) -> None:
+    """Apply the model's input caps in whichever process loaded it.
+
+    Both copies of the embedding tower (the GPU worker and the in-process CPU
+    ``QueryEmbedder``) must preprocess media the same way so their vectors stay
+    interchangeable. When *include_media* is False (``query_modality: text``),
+    only the text tower is loaded so the audio/vision caps are skipped.
     """
-    if embeddings is None or query_embedding is None:
-        return [0.0]
-    embeddings = np.asarray(embeddings, dtype=np.float32)
-    query_embedding = np.asarray(query_embedding, dtype=np.float32).ravel()
-    if embeddings.size == 0 or query_embedding.size == 0:
-        return [0.0]
-    rows = embeddings.reshape(-1, query_embedding.shape[0])
-    rows = rows / np.clip(np.linalg.norm(rows, axis=-1, keepdims=True), 1e-12, None)
-    query_embedding = query_embedding / max(float(np.linalg.norm(query_embedding)), 1e-12)
-    return (rows @ query_embedding).astype(np.float32).tolist()
+    if not include_media:
+        return
+    _cap_audio_decode(float(getattr(cfg.embedder, 'audio_seconds', 30.0) or 30.0))
+    _cap_visual_pixels(model, _visual_max_side(cfg))
 
 
-# ---------------------------------------------------------------------------
-# Worker implementation — runs inside the subprocess
-# ---------------------------------------------------------------------------
+def _load_bundled_extensions(kind: str) -> set[str]:
+    """Read extensions for *kind* from the bundled ``media_types.yaml``.
 
-class _OmniEmbedderImpl:
-    """Holds the model and the CUDA context inside the worker process."""
+    Used only as a fallback when a caller constructs a minimal config without
+    merging ``media_types.yaml`` (for example in unit tests), keeping
+    ``media_types.yaml`` as the single source of truth with zero duplicated
+    extension lists in Python.
+    """
+    import yaml
+    from anagnorisis_core.media.media_types import bundled_media_types_dir
+
+    yaml_path = os.path.join(bundled_media_types_dir(), 'media_types.yaml')
+    try:
+        with open(yaml_path, 'r', encoding='utf-8') as fh:
+            data = yaml.safe_load(fh) or {}
+        exts = ((data.get('media_types') or {}).get(kind) or {}).get('extensions') or []
+        return {str(e).lower() for e in exts}
+    except Exception:
+        return set()
+
+
+class _MediaPreprocessor:
+    """Shared media preparation used by both the GPU worker and CPU query tower.
+
+    Guarantees that an image, audio track, or video clip reaches the model as
+    the exact same decoded array/image whether indexed in the background on GPU
+    or embedded on demand on CPU for "Find Similar":
+      - Videos: evenly-spaced 512px frames via ffmpeg (never handing a raw video
+        path to transformers, which decodes the entire file into RAM and OOMs),
+        fused with the video's 5 x 6s crossfaded soundtrack as ``(audio, frames)``
+        when an audio track is present and ``video_include_audio`` is enabled.
+      - Images: single-pass aspect-ratio-preserving rescale to ``video_frame_max_size``
+        long side (never cropped, avoids double-decoding in ``custom_st.py``).
+      - Audio: tracks up to ``audio_seconds`` (30s) decoded whole; longer tracks
+        sampled as ``audio_segments`` (5) evenly-spaced 6s clips stitched with
+        ``audio_crossfade_ms`` (100 ms) equal-power crossfades into one 30s
+        16 kHz mono float32 waveform.
+    """
 
     def __init__(self, cfg):
         self.cfg = cfg
-        self.model = None
-        self.embedding_dim = None
-        self.model_hash = None
-        import torch
-
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.max_seq_length = None
         self._video_extensions = None
         self._image_extensions = None
+        self._audio_extensions = None
 
-    # -- setup ----------------------------------------------------------
-
-    def initiate(self, models_folder: str):
-        if self.model is not None:
-            return self._state()
-
-        model_name = self.cfg.embedder.model_name
-        local_path = os.path.join(models_folder, model_name.replace('/', '__'))
-        _ensure_model_downloaded(model_name, local_path)
-
-        from sentence_transformers import SentenceTransformer
-
-        task = getattr(self.cfg.embedder, 'task', 'retrieval')
-        self.model = SentenceTransformer(
-            local_path,
-            trust_remote_code=True,
-            model_kwargs={'default_task': task},
-            device=str(self.device),
-        )
-        self.model.eval()
-        _block_url_fetching()
-        _cap_audio_decode(float(getattr(self.cfg.embedder, 'audio_seconds', 30.0) or 30.0))
-        _cap_visual_pixels(self.model, self._visual_max_side())
-
-        self.max_seq_length = int(getattr(self.model, 'max_seq_length', 0) or 0)
-        self.model_hash = self._calculate_model_hash(local_path)
-        probe = self.model.encode_document('probe', truncate_dim=self._truncate_dim())
-        self.embedding_dim = int(np.asarray(probe).ravel().shape[0])
-
-        print(f"OmniEmbedder (Worker): Initiated '{model_name}' on {self.device}. "
-              f"dim={self.embedding_dim} max_seq_length={self.max_seq_length}")
-        return self._state()
-
-    def _state(self):
-        return {
-            'embedding_dim': self.embedding_dim,
-            'device_type': self.device.type,
-            'model_hash': self.model_hash,
-            'max_seq_length': self.max_seq_length,
-        }
-
-    def _truncate_dim(self) -> Optional[int]:
-        dim = getattr(self.cfg.embedder, 'embedding_dimension', None)
-        return int(dim) if dim else None
-
-    def _calculate_model_hash(self, local_path: str) -> str:
-        """Fingerprint what determines a vector: the weights plus the settings
-        that change how they are applied.
-
-        ``task`` selects a different LoRA and the truncation dim changes the
-        vector's length, so both alter the output while leaving the files
-        untouched — see :mod:`anagnorisis_core.models.model_identity` for why this reads the files
-        rather than the loaded model.
-        """
-        return compute_model_hash(self.cfg, os.path.dirname(local_path))
-
-    # -- embedding ------------------------------------------------------
-
-    def embed_query(self, item: EmbedInput) -> np.ndarray:
-        """Encode what the user is searching *for* (any modality)."""
-        item = self._prepare(item)
-        return self._to_numpy(self.model.encode_query(item, truncate_dim=self._truncate_dim()))
-
-    def embed_document(self, item: EmbedInput) -> np.ndarray:
-        """Encode a thing being searched *over* (any modality)."""
-        item = self._prepare(item)
-        return self._to_numpy(self.model.encode_document(item, truncate_dim=self._truncate_dim()))
-
-    # -- video -----------------------------------------------------------
-
-    def _visual_max_side(self) -> int:
+    def visual_max_side(self) -> int:
         """Long side, in pixels, that any image or frame is reduced to first."""
-        return int(getattr(self.cfg.embedder, 'video_frame_max_size', 512) or 512)
+        return _visual_max_side(self.cfg)
 
-    def _prepare(self, item):
-        """Hand media in as decoded arrays rather than as a path.
+    def _extensions_for(self, kind: str) -> set[str]:
+        exts = OmegaConf.select(self.cfg, f'media_types.{kind}.extensions', default=None)
+        if exts:
+            return {str(e).lower() for e in exts}
+        return _load_bundled_extensions(kind)
 
-        Given a video path, transformers decodes the *entire* file into memory
-        before sampling it down, which kills the worker on clips as small as
-        24 MB. (Its preferred decoder, torchcodec, avoids that but ships
-        CUDA-version specific binaries.) Sampling here keeps the cost
-        proportional to the number of frames we actually want, not to the
-        length of the file.
-
-        Images are resolved here for a different reason. Handed a path, the
-        model decodes the file *twice*: once inside ``_is_media_string`` purely
-        to learn that it is an image, throwing the pixels away, and again when
-        it actually encodes it. Passing a decoded image takes the non-string
-        branch and costs one decode, and it is also where the 512px long side
-        gets enforced rather than left to the processor.
-        """
-        if not isinstance(item, str):
-            return item
-        if self._is_video(item):
-            frames = self._sample_video_frames(item)
-            if frames is None:
-                # Do NOT fall back to handing over the path: that is the
-                # full-decode route that kills the worker. An unreadable video
-                # is a failed file, which the caller records and moves past.
-                raise ValueError(f"Could not sample frames from video: {item}")
-            return frames
-        if self._is_image(item):
-            image = self._load_image(item)
-            if image is not None:
-                return image
-        return item
-
-    def _is_image(self, path: str) -> bool:
+    def is_image(self, path: str) -> bool:
         if self._image_extensions is None:
-            from omegaconf import OmegaConf
-            exts = OmegaConf.select(self.cfg, 'media_types.images.extensions', default=None) or []
-            self._image_extensions = {str(e).lower() for e in exts}
+            self._image_extensions = self._extensions_for('images')
         return os.path.splitext(path)[1].lower() in self._image_extensions
 
-    def _load_image(self, path: str):
-        """Decode an image once, no larger than the configured long side.
+    def is_video(self, path: str) -> bool:
+        if self._video_extensions is None:
+            self._video_extensions = self._extensions_for('videos')
+        return os.path.splitext(path)[1].lower() in self._video_extensions
+
+    def is_audio(self, path: str) -> bool:
+        if self._audio_extensions is None:
+            self._audio_extensions = self._extensions_for('audio')
+        return os.path.splitext(path)[1].lower() in self._audio_extensions
+
+    def prepare(self, item):
+        """Hand media in as decoded arrays/images rather than raw file paths.
+
+        Non-string values and plain text queries that are not existing files on
+        disk are returned untouched.
+        """
+        if not isinstance(item, str) or not os.path.isfile(item):
+            return item
+        if self.is_video(item):
+            frames = self.sample_video_frames(item)
+            if frames is None:
+                # Do NOT fall back to handing over the path: that is the
+                # full-decode route that kills the worker or web process.
+                raise ValueError(f"Could not sample frames from video: {item}")
+            if getattr(self.cfg.embedder, 'video_include_audio', True):
+                audio = self.sample_video_audio(item)
+                if audio is not None and audio.size > 0:
+                    # Match custom_st.py's native [audio, video] fusion order so
+                    # visuals and soundtrack combine in a single forward pass.
+                    return (audio, frames)
+            return frames
+        if self.is_image(item):
+            image = self.load_image(item)
+            if image is not None:
+                return image
+        if self.is_audio(item):
+            waveform = self.sample_audio(item)
+            if waveform is not None:
+                return waveform
+        return item
+
+    def load_image(self, path: str):
+        """Decode an image once, rescaled (never cropped) to the configured long side.
 
         ``draft()`` lets the JPEG decoder do the downscale while decoding rather
         than after, so a 12 MP photo never becomes a 12 MP array in the first
@@ -387,7 +355,7 @@ class _OmniEmbedderImpl:
         try:
             from PIL import Image as PILImage
 
-            max_side = self._visual_max_side()
+            max_side = self.visual_max_side()
             image = PILImage.open(path)
             try:
                 image.draft('RGB', (max_side, max_side))
@@ -402,17 +370,46 @@ class _OmniEmbedderImpl:
                 )
             return image
         except Exception as exc:
-            print(f"OmniEmbedder (Worker): image decode failed for {path}: {exc}")
+            print(f"OmniEmbedder: image decode failed for {path}: {exc}")
             return None
 
-    def _is_video(self, path: str) -> bool:
-        if self._video_extensions is None:
-            from omegaconf import OmegaConf
-            exts = OmegaConf.select(self.cfg, 'media_types.videos.extensions', default=None) or []
-            self._video_extensions = {str(e).lower() for e in exts}
-        return os.path.splitext(path)[1].lower() in self._video_extensions
+    def sample_audio(
+        self,
+        path: str,
+        *,
+        allow_librosa_fallback: bool = True,
+    ) -> Optional[np.ndarray]:
+        """Decode short audio whole, or stitch evenly-spaced clips across long audio."""
+        from anagnorisis_core.models.media_io import sample_audio_for_embedding
 
-    def _sample_video_frames(self, path: str) -> Optional[np.ndarray]:
+        max_seconds = float(getattr(self.cfg.embedder, 'audio_seconds', 30.0) or 30.0)
+        n_segments = int(getattr(self.cfg.embedder, 'audio_segments', 5) or 5)
+        crossfade_ms = float(
+            getattr(self.cfg.embedder, 'audio_crossfade_ms', 100.0)
+            if getattr(self.cfg.embedder, 'audio_crossfade_ms', None) is not None
+            else 100.0
+        )
+        try:
+            return sample_audio_for_embedding(
+                path,
+                max_seconds=max_seconds,
+                n_segments=n_segments,
+                crossfade_ms=crossfade_ms,
+                allow_librosa_fallback=allow_librosa_fallback,
+            )
+        except Exception as exc:
+            print(f"OmniEmbedder: audio sampling failed for {path}: {exc}")
+            return None
+
+    def sample_video_audio(self, path: str) -> Optional[np.ndarray]:
+        """Extract the video's soundtrack via fast ffmpeg seeking if an audio stream exists."""
+        from anagnorisis_core.models.media_io import has_audio_stream
+
+        if not has_audio_stream(path):
+            return None
+        return self.sample_audio(path, allow_librosa_fallback=False)
+
+    def sample_video_frames(self, path: str) -> Optional[np.ndarray]:
         """Evenly spaced frames as (T, H, W, 3) uint8, downscaled. None on failure.
 
         This is where video indexing actually spends its time: measured 4.63s
@@ -420,7 +417,7 @@ class _OmniEmbedderImpl:
         is the whole cost and the GPU is idle waiting for it.
 
         One sequential ffmpeg pass beats seeking to sixteen positions, because
-        every `CAP_PROP_POS_FRAMES` on long-GOP H.264 re-seeks to a keyframe and
+        every ``CAP_PROP_POS_FRAMES`` on long-GOP H.264 re-seeks to a keyframe and
         decodes forward again. Measured over five demo videos: 2.65s against
         4.63s, with the scaling done during decode rather than after. OpenCV
         stays as the fallback for whatever ffmpeg will not open.
@@ -452,7 +449,7 @@ class _OmniEmbedderImpl:
         import subprocess
 
         count = int(getattr(self.cfg.embedder, 'video_frames', 16) or 16)
-        max_side = self._visual_max_side()
+        max_side = self.visual_max_side()
         duration = self._video_duration(path)
         if not duration or count <= 0:
             return None
@@ -502,7 +499,7 @@ class _OmniEmbedderImpl:
             return None
 
         count = int(getattr(self.cfg.embedder, 'video_frames', 16) or 16)
-        max_side = int(getattr(self.cfg.embedder, 'video_frame_max_size', 512) or 512)
+        max_side = self.visual_max_side()
 
         capture = cv2.VideoCapture(path)
         try:
@@ -530,10 +527,142 @@ class _OmniEmbedderImpl:
             w = min(f.shape[1] for f in frames)
             return np.stack([f[:h, :w] for f in frames]).astype(np.uint8)
         except Exception as exc:
-            print(f"OmniEmbedder (Worker): frame sampling failed for {path}: {exc}")
+            print(f"OmniEmbedder: frame sampling failed for {path}: {exc}")
             return None
         finally:
             capture.release()
+
+
+def cosine_similarity(embeddings, query_embedding) -> List[float]:
+    """Cosine similarity of each row against the query.
+
+    Deliberately a plain function rather than a method on the embedder: it is
+    pure arithmetic, and routing it through the GPU worker would wake the model
+    just to do a matrix multiply — on the search path, of all places.
+    """
+    if embeddings is None or query_embedding is None:
+        return [0.0]
+    embeddings = np.asarray(embeddings, dtype=np.float32)
+    query_embedding = np.asarray(query_embedding, dtype=np.float32).ravel()
+    if embeddings.size == 0 or query_embedding.size == 0:
+        return [0.0]
+    rows = embeddings.reshape(-1, query_embedding.shape[0])
+    rows = rows / np.clip(np.linalg.norm(rows, axis=-1, keepdims=True), 1e-12, None)
+    query_embedding = query_embedding / max(float(np.linalg.norm(query_embedding)), 1e-12)
+    return (rows @ query_embedding).astype(np.float32).tolist()
+
+
+# ---------------------------------------------------------------------------
+# Worker implementation — runs inside the subprocess
+# ---------------------------------------------------------------------------
+
+class _OmniEmbedderImpl:
+    """Holds the model and the CUDA context inside the worker process."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.model = None
+        self.embedding_dim = None
+        self.model_hash = None
+        import torch
+
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.max_seq_length = None
+        self._preprocessor = _MediaPreprocessor(cfg)
+
+    # -- setup ----------------------------------------------------------
+
+    def initiate(self, models_folder: str):
+        if self.model is not None:
+            return self._state()
+
+        model_name = self.cfg.embedder.model_name
+        local_path = os.path.join(models_folder, model_name.replace('/', '__'))
+        _ensure_model_downloaded(model_name, local_path)
+
+        from sentence_transformers import SentenceTransformer
+
+        task = getattr(self.cfg.embedder, 'task', 'retrieval')
+        self.model = SentenceTransformer(
+            local_path,
+            trust_remote_code=True,
+            model_kwargs={'default_task': task},
+            device=str(self.device),
+        )
+        self.model.eval()
+        _block_url_fetching()
+        _apply_input_caps(self.model, self.cfg, include_media=True)
+
+        self.max_seq_length = int(getattr(self.model, 'max_seq_length', 0) or 0)
+        self.model_hash = self._calculate_model_hash(local_path)
+        probe = self.model.encode_document('probe', truncate_dim=self._truncate_dim())
+        self.embedding_dim = int(np.asarray(probe).ravel().shape[0])
+
+        print(f"OmniEmbedder (Worker): Initiated '{model_name}' on {self.device}. "
+              f"dim={self.embedding_dim} max_seq_length={self.max_seq_length}")
+        return self._state()
+
+    def _state(self):
+        return {
+            'embedding_dim': self.embedding_dim,
+            'device_type': self.device.type,
+            'model_hash': self.model_hash,
+            'max_seq_length': self.max_seq_length,
+        }
+
+    def _truncate_dim(self) -> Optional[int]:
+        dim = getattr(self.cfg.embedder, 'embedding_dimension', None)
+        return int(dim) if dim else None
+
+    def _calculate_model_hash(self, local_path: str) -> str:
+        """Fingerprint what determines a vector: the weights plus the settings
+        that change how they are applied.
+
+        ``task`` selects a different LoRA and the truncation dim changes the
+        vector's length, so both alter the output while leaving the files
+        untouched — see :mod:`anagnorisis_core.models.model_identity` for why this reads the files
+        rather than the loaded model.
+        """
+        return compute_model_hash(self.cfg, os.path.dirname(local_path))
+
+    # -- embedding ------------------------------------------------------
+
+    def embed_query(self, item: EmbedInput) -> np.ndarray:
+        """Encode what the user is searching *for* (any modality)."""
+        item = self._prepare(item)
+        return self._to_numpy(self.model.encode_query(item, truncate_dim=self._truncate_dim()))
+
+    def embed_document(self, item: EmbedInput) -> np.ndarray:
+        """Encode a thing being searched *over* (any modality)."""
+        item = self._prepare(item)
+        return self._to_numpy(self.model.encode_document(item, truncate_dim=self._truncate_dim()))
+
+    # -- media preprocessing (delegated to shared _MediaPreprocessor) ---
+
+    def _visual_max_side(self) -> int:
+        """Long side, in pixels, that any image or frame is reduced to first."""
+        return self._preprocessor.visual_max_side()
+
+    def _prepare(self, item):
+        return self._preprocessor.prepare(item)
+
+    def _is_image(self, path: str) -> bool:
+        return self._preprocessor.is_image(path)
+
+    def _load_image(self, path: str):
+        return self._preprocessor.load_image(path)
+
+    def _is_video(self, path: str) -> bool:
+        return self._preprocessor.is_video(path)
+
+    def _is_audio(self, path: str) -> bool:
+        return self._preprocessor.is_audio(path)
+
+    def _sample_video_frames(self, path: str) -> Optional[np.ndarray]:
+        return self._preprocessor.sample_video_frames(path)
+
+    def _sample_audio(self, path: str) -> Optional[np.ndarray]:
+        return self._preprocessor.sample_audio(path)
 
     def embed_documents(self, items: List[EmbedInput]) -> np.ndarray:
         """Batch form of embed_document. Returns [N, D]."""
@@ -930,6 +1059,7 @@ class QueryEmbedder:
         self._model = None
         self._load_lock = threading.Lock()
         self._load_attempted = False
+        self._preprocessor = _MediaPreprocessor(cfg)
 
     @classmethod
     def get_instance(cls, cfg) -> "QueryEmbedder":
@@ -981,15 +1111,16 @@ class QueryEmbedder:
         dim = getattr(self.cfg.embedder, 'embedding_dimension', None)
         return int(dim) if dim else None
 
-    def _encode(self, text: str, query_side: bool) -> Optional[np.ndarray]:
+    def _encode(self, item, query_side: bool) -> Optional[np.ndarray]:
         if not self._ensure_loaded():
             return None
         try:
             import torch as _torch
+            prepared = self._preprocessor.prepare(item) if self.modality != 'text' else item
             with _torch.no_grad():
                 encode = self._model.encode_query if query_side else self._model.encode_document
                 return np.asarray(
-                    encode(text, truncate_dim=self._truncate_dim()), dtype=np.float32
+                    encode(prepared, truncate_dim=self._truncate_dim()), dtype=np.float32
                 ).ravel()
         except Exception as exc:
             print(f"[QueryEmbedder] Failed to embed on CPU: {exc}")
@@ -1027,6 +1158,11 @@ class QueryEmbedder:
                 # The search path is the more exposed one: a query pasted into
                 # the search bar reaches this directly.
                 _block_url_fetching()
+                # Apply the exact same input caps the GPU worker uses so CPU
+                # media queries land in the same vector space as indexed files.
+                _apply_input_caps(
+                    self._model, self.cfg, include_media=(self.modality != 'text')
+                )
                 self._load_attempted = True
                 print(f"[QueryEmbedder] Loaded on CPU for search queries "
                       f"(modality={self.modality!r}).")

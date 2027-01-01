@@ -18,8 +18,9 @@ from typing import Optional
 import numpy as np
 
 from anagnorisis_core.storage.caching import get_two_level_cache
-from anagnorisis_core.search.content_cache import (CACHE_PREFIX, CONTENT_ALGORITHM_VERSION,
-                                            embedding_cache_key)
+from anagnorisis_core.search.content_cache import (
+    CACHE_PREFIX, CONTENT_ALGORITHM_VERSION, content_algorithm_version, embedding_cache_key,
+)
 from anagnorisis_core.media.media_types import MediaType
 from anagnorisis_core.search.proxy import EmbeddingProxyGenerator
 from anagnorisis_core.models.embedder import (get_omni_embedder, get_query_embedder,
@@ -87,7 +88,9 @@ class _ProxySource:
         model_hash = self.model_hash
         if not model_hash:
             return None
-        return embedding_cache_key(file_path, model_hash, CONTENT_ALGORITHM_VERSION)
+        return embedding_cache_key(
+            file_path, model_hash, content_algorithm_version(self.name)
+        )
 
     def cached_embedding(self, file_path: str) -> Optional[np.ndarray]:
         """The file's content embedding if already computed, else None.

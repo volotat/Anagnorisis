@@ -16,7 +16,13 @@ import time
 from urllib.parse import quote
 
 from flask import current_app, jsonify, request
+from omegaconf import OmegaConf
 
+from anagnorisis_core.media.media_types import (
+    MediaTypeRegistry,
+    bundled_media_types_dir,
+    get_registry,
+)
 from src.module_ui_schema import (
     get_module_ui_schema,
     module_title,
@@ -26,17 +32,37 @@ from src.user_context import get_allowed_module_names, get_current_user
 from . import api_v1_bp
 
 
-# Video formats that typically need HLS transcoding rather than HTML5 Direct Play.
-_HLS_FALLBACK_VIDEO_EXTS = frozenset({
-    '.mkv', '.avi', '.mov', '.wmv', '.flv', '.ts', '.m2ts', '.mts',
-    '.mpg', '.mpeg', '.vob', '.3gp', '.ogv', '.asf', '.rmvb',
-})
+# Containers that smart TVs and browsers can usually Direct Play via HTML5
+# <video> without server-side FFmpeg HLS transcoding. All other video formats
+# default to HLS.
+_DIRECT_PLAY_VIDEO_EXTS = frozenset({'.mp4', '.m4v', '.webm'})
 
-_DIRECT_VIDEO_EXTS = frozenset({'.mp4', '.m4v', '.webm'})
-_AUDIO_EXTS = frozenset({'.mp3', '.flac', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.wma', '.aiff'})
-_IMAGE_EXTS = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.tif', '.avif'})
-_TEXT_EXTS = frozenset({'.txt', '.md', '.markdown', '.json', '.yaml', '.yml', '.csv', '.log', '.py', '.js', '.css', '.ini', '.toml', '.xml', '.rst'})
-_DOC_EXTS = frozenset({'.pdf', '.epub', '.doc', '.docx', '.odt', '.rtf'})
+# Maps MediaTypeRegistry plural names to the singular API v1 media_type contract.
+_REGISTRY_TO_API_TYPE = {
+    'videos': 'video',
+    'audio': 'audio',
+    'images': 'image',
+    'text': 'text',
+    'documents': 'document',
+}
+
+_FALLBACK_REGISTRY: MediaTypeRegistry | None = None
+
+
+def _lookup_registry_type(file_path: str) -> str | None:
+    """Resolve *file_path*'s media type through the shared MediaTypeRegistry."""
+    global _FALLBACK_REGISTRY
+    if not file_path:
+        return None
+    cfg = getattr(current_app, 'cfg', None)
+    if cfg is not None and OmegaConf.select(cfg, 'media_types', default=None):
+        mt = get_registry(cfg).for_file(file_path)
+        return mt.name if mt is not None else None
+    if _FALLBACK_REGISTRY is None:
+        yaml_path = os.path.join(bundled_media_types_dir(), 'media_types.yaml')
+        _FALLBACK_REGISTRY = MediaTypeRegistry(OmegaConf.load(yaml_path))
+    mt = _FALLBACK_REGISTRY.for_file(file_path)
+    return mt.name if mt is not None else None
 
 
 def _get_module_handlers(app, module_name: str):
@@ -122,17 +148,9 @@ def _guess_media_type(module_name: str, file_path: str, file_info: dict) -> str:
     if mt in ('documents', 'document'):
         return 'document'
 
-    ext = os.path.splitext((file_path or '').lower())[1]
-    if ext in _DIRECT_VIDEO_EXTS or ext in _HLS_FALLBACK_VIDEO_EXTS:
-        return 'video'
-    if ext in _AUDIO_EXTS:
-        return 'audio'
-    if ext in _IMAGE_EXTS:
-        return 'image'
-    if ext in _TEXT_EXTS:
-        return 'text'
-    if ext in _DOC_EXTS:
-        return 'document'
+    reg_name = _lookup_registry_type(file_path)
+    if reg_name is not None:
+        return _REGISTRY_TO_API_TYPE.get(reg_name, 'other')
     return 'other'
 
 
@@ -170,7 +188,7 @@ def _normalize_item(module_name: str, raw: dict) -> dict:
     elif media_type == 'video':
         ext = os.path.splitext(file_path.lower())[1]
         is_remote = bool(file_path) and not file_path.startswith('osfs://')
-        needs_hls = (ext in _HLS_FALLBACK_VIDEO_EXTS) or is_remote
+        needs_hls = (ext not in _DIRECT_PLAY_VIDEO_EXTS) or is_remote
         stream_url = f"/api/v1/media/stream?path={quote(file_path, safe='')}"
         preview_path = file_info.get('preview_path')
         if preview_path:
