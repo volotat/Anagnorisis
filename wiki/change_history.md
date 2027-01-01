@@ -1,27 +1,29 @@
 # Change History
 
-### Version 0.5.1 (?)
+### Version 0.5.1 (01.01.2027)
 
-*  **Multi-Client Architecture:**
-    *   Added a versioned JSON REST API (`/api/v1/*`) with revocable per-user Bearer token authentication (scoped to each user's granted folders and personal recommendation model), server-side resized thumbnails, HTTP Range streaming, HLS playback control, text/Markdown reading, and 0–10 rating & watch/play tracking.
-    *   Added a YouTube-TV-style **6-character device pairing flow**: TV and agent clients display a short code you approve in one click under `/account` → *Pair a TV or Device* (with per-device session listing and revocation), so you never have to type passwords on a TV remote.
-    *   Fixed a bug in the Music module where `length` filtering returned an unexpected response shape.
-*  **TV Mode & Universal Loudness Normalization:**
-    *   Added a 10-foot, remote-friendly **TV Mode** (`clients/tv-web/`) usable directly in any browser at `/tv/` (accessible from the account menu) and packaged as a native Samsung Smart TV `.wgt` app under `clients/tizen/`.
-    *   Supports Home recommendation shelves, D-pad spatial navigation, remote 0–10 ratings, folder browsing, full filename/semantic-content/semantic-metadata search, Find Similar, background music playback, photo slideshows, text/article reading, and video/YouTube playback across all allowed modules.
-    *   Added universal audio loudness normalization across videos, YouTube streams, and music: server-side FFmpeg EBU R128 normalization (`loudnorm=I=-16:TP=-1.5:LRA=11`, configurable via `videos.normalize_audio`) plus a real-time Web Audio RMS leveler and soft-knee limiter on direct playback and audio streams (with a `Loudness: On/Off` toggle in the TV Player HUD).
-    *   Updated [clients/tizen/build.sh](clients/tizen/build.sh) to automatically build, sign, and deploy `.wgt` packages to a Samsung TV using either `apps2samsung-cli` or Tizen Studio CLI.
-*  **Schema-Driven UI Architecture:**
-    *   Moved the entire desktop web application (templates, shared JS components, and offline static assets) cleanly into `clients/webapp/`, alongside `clients/tv-web/`, `clients/tizen/`, `clients/mcp/`, and placeholders for future `clients/ios/` and `clients/android/` apps.
-    *   Replaced per-module HTML/JS/CSS files with pure-Python declarative structural descriptors (`modules/<name>/ui_schema.py`, served via `GET /api/v1/modules`) so every client builds its interface automatically from the same module definitions (while preserving a legacy template fallback for unmigrated third-party modules).
-    *   Standardized module ordering across all clients: **Files → Images → Music → Text → Videos → External modules** (followed by **Train** on desktop web).
-    *   Unified all client app icons and browser favicons using the new `v0.2` logo (`project_info/logos/v0.2.jpeg`).
-*  **Personal AI Agent MCP Client Draft (`clients/mcp/`):**
-    *   Added a zero-dependency Model Context Protocol (MCP) stdio client draft under `clients/mcp/` (with `--pair` device pairing and Hermes example config) so personal AI agents can query Anagnorisis recommendations, search libraries, and record user preference ratings directly from chat.
-*  **AMD ROCm Docker Fix:**
-    *   Updated the `GPU_BACKEND=rocm` PyTorch wheel index in `Dockerfile` from `rocm6.2` (which capped out at PyTorch `2.5.1` and was rejected by `transformers>=5.5`, causing every module to fail startup) to `rocm6.4` (PyTorch `2.9.x`).
-    *   Added an optional `PYTORCH_INDEX_URL` Docker build argument (documented in `docker-compose.override.example.yaml`) so machines with older or newer GPU drivers can select a custom PyTorch wheel index without editing `Dockerfile`.
-    *   Added a build-time verification step confirming `transformers` accepts the installed PyTorch build before producing an image.
+This release opens Anagnorisis up to multiple front-ends—starting with a dedicated TV interface and an early AI agent client—backed by a versioned REST API and shared module UI definitions.
+
+*  **REST API:**
+    *   Added a versioned JSON API (`/api/v1/*`) with revocable per-user token authentication, resized thumbnails, range streaming, HLS playback control, text reading, and 0–10 rating and playback tracking.
+    *   Added 6-character device pairing: TV and agent clients show a short code you approve under `/account`, so you never have to type passwords with a remote.
+    *   Fixed a bug in the Music module where filtering by track length returned the wrong response shape.
+*  **TV Mode:**
+    *   Added a remote-friendly TV interface usable in any browser at `/tv/` (linked from the account menu) and packaged as a Samsung Smart TV `.wgt` app under `clients/tizen/`.
+    *   Covers Home recommendation shelves, D-pad navigation, folder browsing, all search modes, Find Similar, remote 0–10 ratings, background music, photo slideshows, Markdown reading, and video/YouTube playback across every allowed module.
+    *   `clients/tizen/build.sh` builds, signs, and deploys the `.wgt` package directly to a Samsung TV using `apps2samsung-cli` or Tizen Studio.
+*  **Audio Loudness:**
+    *   Normalized audio loudness across videos, YouTube streams, and music so switching between quiet and loud files no longer causes sudden volume jumps.
+    *   Server-transcoded HLS video streams use FFmpeg EBU R128 loudness normalization (configurable via `videos.normalize_audio`), while direct video, YouTube, and music playback use a real-time Web Audio leveler and limiter (toggleable in the TV player HUD).
+*  **Client Layout:**
+    *   Moved the desktop web app into `clients/webapp/` alongside `clients/tv-web/`, `clients/tizen/`, `clients/mcp/`, and placeholders for future `clients/ios/` and `clients/android/` apps.
+    *   Replaced per-module HTML/JS/CSS templates with Python descriptors (`modules/<name>/ui_schema.py`) so every client builds its interface from the same module definitions, while keeping a fallback for unmigrated external modules.
+    *   Standardized module ordering across all clients (`Files`, `Images`, `Music`, `Text`, `Videos`, then external modules, with `Train` last on desktop) and unified all client icons using the `v0.2` logo.
+*  **MCP Client:**
+    *   Added a zero-dependency MCP stdio client draft under `clients/mcp/` (with `--pair` device pairing and a Hermes config example) so personal AI agents can search your library, fetch recommendations, and record ratings directly from chat.
+*  **AMD ROCm:**
+    *   Updated the `GPU_BACKEND=rocm` PyTorch wheel index in `Dockerfile` from `rocm6.2` to `rocm6.4` so `transformers>=5.5` accepts the installed PyTorch build instead of failing module startup.
+    *   Added an optional `PYTORCH_INDEX_URL` build argument (documented in `docker-compose.override.example.yaml`) and a build-time check confirming `transformers` accepts the installed PyTorch version.
 
 
 ### Version 0.5.0 (29.12.2026)

@@ -358,8 +358,10 @@ The project runs two models:
 
 All models are downloaded automatically when the project is started for the first time. This might take some time depending on the internet connection. You can see the progress inside `logs/anagnorisis-app_log.txt` file that will appear in the project's root folder if you run the project from the Docker container.
 
-## Acknowledgments
+## Contributions
+This project prioritizes issues and discussions over the direct PR's. While you still can submit your PR, I will only deal with it when I have enough mental capacity to do so and it happens quite rarely. Usually the code is already updated quite far by this time, so your PR might simply be outdated by then. So please, tell me your ideas, thoughts and concerns in the "Discussions" and I will try to take them into account when developing the project.
 
+## Acknowledgments
 The project uses [Flask](https://flask.palletsprojects.com/) libraries for backend and [Bulma](https://bulma.io/) as frontend CSS framework. For all ML-related stuff [Transformers](https://github.com/huggingface/transformers) and [PyTorch](https://pytorch.org/) are used. This is the main technological stack, however there are more libraries used for specific purposes.
 
 **Huge thanks to [Dystrio](https://huggingface.co/dystrio) for optimizing the MiniCPM-o-4_5 model (used in the early days of the project) specifically for the Anagnorisis project.**
